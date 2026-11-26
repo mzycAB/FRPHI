@@ -1,8 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
-<shape xmlns:android="http://schemas.android.com/apk/res/android"
-    android:shape="rectangle">
-    <corners android:radius="10dp" />
-    <stroke
-        android:width="1.5dp"
-        android:color="#FFFFFF" />
-</shape>
+<!-- 描边按钮（AI / 其他 / 导出谱面…）：按下时填一层淡白，让手机上有"按到了"的反馈。
+     以前按下什么变化都没有，按钮又小，很容易觉得点不动。 -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_pressed="true">
+        <shape android:shape="rectangle">
+            <corners android:radius="10dp" />
+            <solid android:color="#33FFFFFF" />
+            <stroke
+                android:width="1.5dp"
+                android:color="#FFFFFF" />
+        </shape>
+    </item>
+    <item>
+        <shape android:shape="rectangle">
+            <corners android:radius="10dp" />
+            <stroke
+                android:width="1.5dp"
+                android:color="#FFFFFF" />
+        </shape>
+    </item>
+</selector>

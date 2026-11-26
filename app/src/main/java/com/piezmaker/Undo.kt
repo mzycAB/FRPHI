@@ -91,7 +91,13 @@ class UndoEntry {
         val bpmOffsetMs: Double,
         val hLines: Int,
         val vLines: Int,
-        val bpmSegments: List<BpmSegment> = emptyList()
+        val bpmSegments: List<BpmSegment> = emptyList(),
+        /**
+         * 项目流速：「其他 → 编辑 → 流速」除了改当前判定线，还会写进项目设置
+         * （下次进页面 / 导出都用它）。以前它不在快照里 ⇒ 撤销把线改回来了，
+         * 一退出重进又被 meta.speed 按回去，等于没撤。
+         */
+        val speed: Float = 0f
     )
 
     val ops = ArrayList<Op>()

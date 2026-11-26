@@ -151,6 +151,8 @@ class RecordActivity : Activity() {
     private lateinit var menuPanel: View
     private lateinit var topBar: View
     private lateinit var bottomBar: View
+    /** 隐藏遮罩后的 ≡ 恢复手柄（refreshBarsButton 会频繁取它，别每次都 findViewById） */
+    private lateinit var btnShowBars: View
     private lateinit var txtSpeedLabel: TextView
     private lateinit var speedEdit: EditText
     private lateinit var lineEditPanel: View
@@ -223,8 +225,13 @@ class RecordActivity : Activity() {
     private var exporting = false
     private var durationMs: Int = 0
     private var seeking = false
-    /** 草稿是否有未保存改动（保存后清零；退出时没改动就不弹窗） */
-    private var chartDirty = false
+    /** 「保存」按钮的 1 秒结果提示：到期前左上角灰字固定显示 [saveFlashText] */
+    private var saveFlashUntil = 0L
+    private var saveFlashText = ""
+    private val saveFlashClear = Runnable {
+        saveFlashUntil = 0L
+        refreshInfo()
+    }
 
     private val handler = Handler(Looper.getMainLooper())
     // 播放头：不再每帧调 MediaPlayer.currentPosition（Binder 调用 + 抖动），
@@ -319,13 +326,7 @@ class RecordActivity : Activity() {
         ProjectStorage.migrateLegacy()
 
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        window.decorView.systemUiVisibility =
-            View.SYSTEM_UI_FLAG_FULLSCREEN or
-            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
-            View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
-            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
-            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        applyFullscreen()
 
         setContentView(R.layout.activity_record)
         DebugLog.add("boot", "RecordActivity: setContentView ok")
@@ -397,13 +398,8 @@ class RecordActivity : Activity() {
         // 隐藏遮罩 / 恢复遮罩
         btnHideBars = findViewById(R.id.btnHideBars)
         btnHideBars.setOnClickListener {
-            recordView.hideBars = !recordView.hideBars
-            refreshBarsButton()
-            // 只在用户点按钮时落盘：播放/退出打歌会临时改 hideBars，批量 save 会把临时值写进去
-            try {
-                getSharedPreferences("frphi_rec", 0).edit()
-                    .putBoolean("hideBars", recordView.hideBars).apply()
-            } catch (_: Exception) {}
+            // 用户点按钮 ⇒ 立刻落盘；播放/退出打歌的临时变化不落盘（见 setHideBars）
+            setHideBars(!recordView.hideBars, persist = true)
         }
         // 复制 / 粘贴（长按复制 = 剪切；长按粘贴 = 剪贴板面板，下一步做）
         btnCopy = findViewById(R.id.btnCopy)
@@ -427,6 +423,12 @@ class RecordActivity : Activity() {
         recordView.onClipExport = { idx -> exportClipEntry(idx) }
         topBar = findViewById(R.id.topBar)
         bottomBar = findViewById(R.id.bottomBar)
+        btnShowBars = findViewById(R.id.btnShowBars)
+        // ★ 手机端系统栏/挖孔会压在顶部遮罩上：按钮画在状态栏底下 ⇒ 看着在那儿、点却点不到。
+        //   按真实窗口 inset 给两条栏留安全边（系统栏真隐藏时 inset=0，不会白白浪费一行）。
+        applySystemBarInsets()
+        // 隐藏遮罩后的恢复手柄（左上角 ≡）：点一下把上下遮罩叫回来
+        btnShowBars.setOnClickListener { setHideBars(false, persist = true) }
         refreshBarsButton()          // 必须等上面两个 lateinit 赋值之后再刷新
         // 侧边窗口（剪贴板 / 判定线）现在**贴着屏幕边、上下顶到边缘**，会盖住顶部底部两条栏：
         // 窗口开着时 refreshBarsButton() 会自动把两条栏（连同触摸热区）收起来，关掉再恢复。
@@ -743,7 +745,8 @@ class RecordActivity : Activity() {
         menuSpeedEdit = findViewById(R.id.menuSpeedEdit)
         menuNum(menuSpeedEdit, { fmtNum(recordView.lineSpeed) }) { v ->
             val sp = clampLineSpeed(v)
-            recordView.lineSpeed = sp
+            // 走 editMeta：判定线 speed 和项目 meta.speed 算**同一个撤销步**（以前只撤得回判定线）
+            recordView.editMeta(lineSpeed = sp)
             meta = meta.copy(speed = sp.toDouble())
             saveMetaToTab(); refreshInfo(); recordView.invalidate()
             if (!menuSpeedEdit.hasFocus()) menuSpeedEdit.setText(fmtNum(sp))
@@ -822,12 +825,14 @@ class RecordActivity : Activity() {
         recordView.onMetaSnapRestore = { s ->
             meta = meta.copy(
                 bpm = s.bpm, bpmOffsetMs = s.bpmOffsetMs,
-                hLines = s.hLines, vLines = s.vLines, bpmSegments = s.bpmSegments
+                hLines = s.hLines, vLines = s.vLines, bpmSegments = s.bpmSegments,
+                speed = if (s.speed > 0f) s.speed.toDouble() else meta.speed
             )
             bpmMenuEdit.setText(fmtNum(s.bpm.toFloat()))
             bpmOffsetMenuEdit.setText(fmtNum(s.bpmOffsetMs.toFloat()))
             hLinesMenuEdit.setText(s.hLines.toString())
             vLinesMenuEdit.setText(s.vLines.toString())
+            if (s.speed > 0f) menuSpeedEdit.setText(fmtNum(s.speed))
             saveMetaToTab()
             refreshInfo()
         }
@@ -970,7 +975,8 @@ class RecordActivity : Activity() {
         })
 
         findViewById<View>(R.id.btnBack).setOnClickListener {
-            if (recordView.hideBars) { recordView.hideBars = false; refreshBarsButton() }
+            // 退出不再偷偷把 hideBars 改回 false：以前这里改了内存却不落盘，
+            // 于是"退出前遮罩是显示的、下次进来又是隐藏的"——用户报的持久性问题。
             // ★ 从选曲页进来的曲子：退出就是「回主界面」，绝不落到编辑界面（用户点名，仅限选曲页的曲子）
             if (fromPlayPage) { backToMainPage(); return@setOnClickListener }
             askSaveAndExit()
@@ -994,10 +1000,8 @@ class RecordActivity : Activity() {
         findViewById<View>(R.id.btnOther2).setOnClickListener {
             showOtherMenu(menuPanel.visibility != View.VISIBLE)
         }
-        // 保存：把当前改动写进草稿（没有改动就不重复写盘）
-        findViewById<View>(R.id.btnSave).setOnClickListener {
-            if (chartDirty) saveDraft()
-        }
+        // 保存：立刻把当前谱面写进草稿，并在左上角灰字提示 1 秒（见 onSaveButton）
+        findViewById<View>(R.id.btnSave).setOnClickListener { onSaveButton() }
         // 撤销：一次回退一步（放置 / 拖动 / 删除 / 判定线 / 关键帧），可连续撤销
         // ★ 联机中不撤销（用户点名：把联机的撤销功能删掉），但按钮照旧留在界面上
         findViewById<View>(R.id.btnUndo).setOnClickListener {
@@ -1088,8 +1092,7 @@ class RecordActivity : Activity() {
         if (fromPlayPage) {
             recordView.editMode = false
             if (barsBeforePlay == null) barsBeforePlay = false
-            recordView.hideBars = true
-            refreshBarsButton()
+            setHideBars(true, persist = false)   // 选曲页进来先打歌：临时收起，不覆盖用户的设置
         }
         refreshInfo()
         // 噪域提示：让谱师知道这谱的噪域已经读到了（但没有噪域就一个字都不出）
@@ -1323,17 +1326,88 @@ class RecordActivity : Activity() {
         btnGhostPlace.setTextColor(if (recordView.ghostPlace) MENU_ON else MENU_OFF)
     }
 
+    /**
+     * 顶部/底部两条工具条按真实窗口 inset 让位（状态栏、导航栏、横屏挖孔）。
+     *
+     * 以前两条栏直接顶到屏幕边：Android 15 强制 edge-to-edge 之后状态栏不一定被旧 flag 收掉，
+     * 就压在遮罩上——按钮看得见、手指按下去却被系统栏吃掉（用户报的
+     * 「保存 / 其他点不到，点击区域像错位」）。系统栏真隐藏时 inset 就是 0，不会多留空白。
+     */
+    /** 两条栏的原始内边距（只取一次：重复取会把已经加过 inset 的值当基准，越加越多） */
+    private var topBarBasePad: IntArray? = null
+    private var bottomBarBasePad: IntArray? = null
+
+    @Suppress("DEPRECATION")
+    private fun applySystemBarInsets() {
+        val root = findViewById<View>(android.R.id.content) ?: return
+        if (!this::topBar.isInitialized || !this::bottomBar.isInitialized) return
+        val tp = topBarBasePad ?: intArrayOf(
+            topBar.paddingLeft, topBar.paddingTop, topBar.paddingRight, topBar.paddingBottom
+        ).also { topBarBasePad = it }
+        val bp = bottomBarBasePad ?: intArrayOf(
+            bottomBar.paddingLeft, bottomBar.paddingTop, bottomBar.paddingRight, bottomBar.paddingBottom
+        ).also { bottomBarBasePad = it }
+        root.setOnApplyWindowInsetsListener { _, insets ->
+            val l: Int
+            val t: Int
+            val r: Int
+            val b: Int
+            if (Build.VERSION.SDK_INT >= 30) {
+                val i = insets.getInsets(
+                    android.view.WindowInsets.Type.systemBars() or
+                        android.view.WindowInsets.Type.displayCutout()
+                )
+                l = i.left; t = i.top; r = i.right; b = i.bottom
+            } else {
+                l = insets.systemWindowInsetLeft
+                t = insets.systemWindowInsetTop
+                r = insets.systemWindowInsetRight
+                b = insets.systemWindowInsetBottom
+            }
+            val nl = tp[0] + l
+            val nt = tp[1] + t
+            val nr = tp[2] + r
+            if (topBar.paddingLeft != nl || topBar.paddingTop != nt || topBar.paddingRight != nr) {
+                topBar.setPadding(nl, nt, nr, tp[3])
+            }
+            val bl = bp[0] + l
+            val br = bp[2] + r
+            val bb = bp[3] + b
+            if (bottomBar.paddingLeft != bl || bottomBar.paddingRight != br || bottomBar.paddingBottom != bb) {
+                bottomBar.setPadding(bl, bp[1], br, bb)
+            }
+            insets
+        }
+    }
+
+    /**
+     * 切换「隐藏遮罩」。
+     * [persist] 只给「用户看得见的状态变化」用；Autoplay 进出时的临时收起不落盘，
+     * 否则一次打歌就会把用户的设置改掉。
+     */
+    private fun setHideBars(hide: Boolean, persist: Boolean) {
+        recordView.hideBars = hide
+        refreshBarsButton()
+        if (!persist) return
+        try {
+            getSharedPreferences("frphi_rec", 0).edit().putBoolean("hideBars", hide).apply()
+        } catch (_: Exception) {}
+    }
+
     private fun refreshBarsButton() {
         if (!this::topBar.isInitialized || !this::bottomBar.isInitialized) return   // 兜底：还没 findViewById 就跳过
         // 侧边窗口开着时两条栏一律收起（窗口贴着屏幕边、上下顶到边缘，会盖住它们）
         val sideWindow = this::recordView.isInitialized &&
             (recordView.isLinePanelOpen || recordView.isClipPanelOpen)
         val hidden = recordView.hideBars || sideWindow
-        findViewById<View>(R.id.btnShowBars).visibility = View.GONE
         topBar.visibility = if (hidden) View.GONE else View.VISIBLE
         bottomBar.visibility = if (hidden) View.GONE else View.VISIBLE
-        // 顶部三颗按钮的触摸层跟着遮罩一起显隐，否则遮罩藏了还会误触
-        aiHotZone?.visibility = if (hidden) View.GONE else View.VISIBLE
+        // ★ 遮罩藏起来以后必须留一个点得回去的手柄：以前这个 ≡ 被硬写成 GONE，
+        //   而且它还排在 RecordView 前面（被整屏盖住），藏了遮罩就只剩返回键能救。
+        if (this::btnShowBars.isInitialized) {
+            btnShowBars.visibility =
+                if (recordView.hideBars && !recordView.playMode && !sideWindow) View.VISIBLE else View.GONE
+        }
         // 按钮文字只反映「隐藏遮罩」这个设置本身（窗口临时收起两条栏不算）
         btnHideBars.text = if (recordView.hideBars) "开" else "关"
         btnHideBars.setTextColor(if (recordView.hideBars) MENU_ON else MENU_OFF)
@@ -1466,15 +1540,17 @@ class RecordActivity : Activity() {
      * 噪域编辑模式变成"左上角/右上角/左下角/右下角"（选中的角高亮）。
      */
     private fun refreshPassButtons() {
-        val active = resources.getDrawable(R.drawable.bg_btn_blue, null)
-        val normal = resources.getDrawable(R.drawable.bg_btn_dark, null)
+        // 每次都给一个新实例：bg_btn_dark 现在是带按下态的 selector，
+        // 四个按钮共用一个 Drawable 实例会导致按下态互相串
         if (recordView.noiseEditActive) {
             val labels = arrayOf("左上角", "右上角", "左下角", "右下角")
             val buttons = arrayOf(btnPass1, btnPass2, btnPass3, btnPass4)
             val sel = recordView.noiseCorner
             for (i in 0 until 4) {
                 buttons[i].text = labels[i]
-                buttons[i].background = if (i == sel) active else normal
+                buttons[i].background = resources.getDrawable(
+                    if (i == sel) R.drawable.bg_btn_blue else R.drawable.bg_btn_dark, null
+                )
             }
         } else {
             val labels = arrayOf("第一次", "第二次", "第三次", "第四次")
@@ -1482,7 +1558,9 @@ class RecordActivity : Activity() {
             val p = recordView.pass
             for (i in 0 until 4) {
                 buttons[i].text = labels[i]
-                buttons[i].background = if (i + 1 == p) active else normal
+                buttons[i].background = resources.getDrawable(
+                    if (i + 1 == p) R.drawable.bg_btn_blue else R.drawable.bg_btn_dark, null
+                )
             }
         }
     }
@@ -1521,10 +1599,7 @@ class RecordActivity : Activity() {
         // 音效开关只跟「其他」菜单里的音效按钮走：Autoplay 不再强制打开
         // Autoplay 自动收起上下遮罩（打歌时不需要编辑工具条），退出时还原
         if (barsBeforePlay == null) barsBeforePlay = recordView.hideBars
-        if (!recordView.hideBars) {
-            recordView.hideBars = true
-            refreshBarsButton()
-        }
+        if (!recordView.hideBars) setHideBars(true, persist = false)
         // Autoplay 自动隐藏制作线（退出时还原成上次的状态）
         if (gridBeforePlay == null) gridBeforePlay = recordView.gridMode
         if (recordView.gridMode != 3) {
@@ -1536,6 +1611,7 @@ class RecordActivity : Activity() {
         setScale(playScale(), updateInput = false)
         recordView.prepareBlurredBg()        // 模糊背景提前在子线程做，别卡打歌头几帧
         recordView.startPlaySession(startAt)
+        refreshBarsButton()      // 打歌中不显示左上角的「恢复遮罩」手柄
         // ★ STOP 只落在「进这一局的那个按钮」上（用户点名）：
         //   自己打（PLAY）→ PLAY 变 STOP，AUTOPLAY 保持原样；Autoplay → AUTOPLAY 变 STOP。
         if (recordView.manualPlay) {
@@ -1608,10 +1684,7 @@ class RecordActivity : Activity() {
         gridBeforePlay = null
         scaleBeforePlay?.let { setScale(it, updateInput = true) }   // 退出 Autoplay：还原自定义缩放
         scaleBeforePlay = null
-        barsBeforePlay?.let {                               // 退出 Autoplay：上下遮罩还原
-            recordView.hideBars = it
-            refreshBarsButton()
-        }
+        barsBeforePlay?.let { setHideBars(it, persist = false) }   // 退出 Autoplay：上下遮罩还原（不落盘）
         barsBeforePlay = null
         btnPause.text = "继续"
         btnPlay.text = "AUTOPLAY"
@@ -2089,7 +2162,6 @@ class RecordActivity : Activity() {
         // 本地改动 → 防抖 150ms 推给对面（一次触摸/一次面板修改算一次）
         recordView.onChartChanged = {
             if (!suppressSync) {
-                chartDirty = true                 // 有过改动：退出时才需要问"是否保存"
                 syncPending = true
                 recordView.removeCallbacks(syncRunnable)
                 recordView.postDelayed(syncRunnable, 150)
@@ -2747,110 +2819,52 @@ class RecordActivity : Activity() {
         aiBtn.setOnClickListener { aiDrawer.show() }
     }
 
-    /** 顶部「AI / 其他 / 导出谱面」那一整块的触摸层（含按钮之间的缝隙） */
-    private var aiHotZone: View? = null
-
     /**
-     * 把「AI」「其他」「导出谱面」三颗按钮 + 它们之间的缝隙做成一块连续触摸区。
+     * 「AI / 其他 / 导出谱面」三颗按钮：点一下 = 各自原来的功能；在这块区域往任意方向滑 = 拉出 AI 抽屉。
      *
-     * 之前是给每颗按钮单独挂 OnTouchListener —— 手势会把点击吃掉，表现为"按钮点不动了"。
-     * 现在改成一整块透明层：
-     *   - 点：按坐标找到落点上的按钮，调它的 performClick()（原来的功能一点不变）；
-     *   - 任意方向滑动：拉出 AI 抽屉；
-     *   - 落在缝隙里：只吞掉，不做事。
+     * ★ 这里不再用「一整块透明热区 + 松手后按坐标转发 performClick」：
+     *   热区会把原始触摸全部吃掉，转发时又拿 ev.rawX/rawY（屏幕坐标）去比
+     *   getLocationInWindow()（窗口坐标）—— 状态栏、分屏、悬浮窗下两者差一截，
+     *   手机上就是「按在按钮上看没反应 / 得偏着按」（用户报的「保存 / 其他点不到、点击区域错位」）。
+     *
+     * 现在手势直接挂在按钮自己身上，不做任何坐标换算：
+     *   - ACTION_DOWN 不消费 ⇒ 按钮照常按下、照常点击（也照常长按）；
+     *   - 超过 touchSlop 才认定是滑动 ⇒ 开 AI 抽屉并吃掉后续事件，避免滑动结束又触发一次点击。
      */
     private fun setupAiHotZone(aiBtn: View, otherBtn: View, exportBtn: View) {
-        val root = findViewById<ViewGroup>(android.R.id.content) ?: return
-        val hot = View(this).apply {
-            setBackgroundColor(0x00000000)
-            isClickable = true
-        }
-        // 必须在 AI 抽屉（scrim/panel）之前加进来，否则会盖在抽屉上面
-        root.addView(hot, android.widget.FrameLayout.LayoutParams(0, 0))
-        aiHotZone = hot
-
-        val buttons = arrayOf(aiBtn, otherBtn, exportBtn)
-        // 判定"滑动"的阈值：比系统 touchSlop 再大一点，避免点按时手指轻微滚动被当成滑动
         val touchSlop = android.view.ViewConfiguration.get(this).scaledTouchSlop
             .coerceAtLeast(dp2(16))
-        var downX = 0f
-        var downY = 0f
-        var pulled = false
-
-        hot.setOnTouchListener { v, ev ->
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downX = ev.rawX; downY = ev.rawY; pulled = false
-                    v.isPressed = true
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    if (!pulled && maxOf(
-                            Math.abs(ev.rawX - downX), Math.abs(ev.rawY - downY)
-                        ) > touchSlop
-                    ) {
-                        pulled = true
-                        v.isPressed = false
-                        aiDrawer.show()
+        for (b in arrayOf(aiBtn, otherBtn, exportBtn)) {
+            var downX = 0f
+            var downY = 0f
+            var pulled = false
+            b.setOnTouchListener { v, ev ->
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = ev.rawX; downY = ev.rawY; pulled = false
+                        false                                   // 不吃：交给按钮自己
                     }
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    v.isPressed = false
-                    if (!pulled) {
-                        // 点击：转发给落点上的那颗按钮（缝隙里就什么都不做）
-                        val loc = IntArray(2)
-                        for (b in buttons) {
-                            b.getLocationInWindow(loc)
-                            if (ev.rawX >= loc[0] && ev.rawX <= loc[0] + b.width &&
-                                ev.rawY >= loc[1] && ev.rawY <= loc[1] + b.height
-                            ) {
-                                b.performClick()
-                                break
-                            }
-                        }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (!pulled && maxOf(
+                                Math.abs(ev.rawX - downX), Math.abs(ev.rawY - downY)
+                            ) > touchSlop
+                        ) {
+                            pulled = true
+                            v.isPressed = false                 // 别再画按下态
+                            if (::aiDrawer.isInitialized) aiDrawer.show()
+                            true                                // 认定是滑动：吃掉
+                        } else false
                     }
-                    pulled = false
-                    true
+                    MotionEvent.ACTION_UP -> {
+                        val wasPulled = pulled
+                        pulled = false
+                        wasPulled                               // 滑完别再触发一次点击
+                    }
+                    MotionEvent.ACTION_CANCEL -> { pulled = false; true }
+                    else -> false
                 }
-                MotionEvent.ACTION_CANCEL -> {
-                    v.isPressed = false
-                    pulled = false
-                    true
-                }
-                else -> true
             }
         }
-
-        // 位置跟着按钮走（旋转/键盘/隐藏遮罩都会触发重新布局）
-        fun place() {
-            if (aiBtn.width <= 0 || exportBtn.width <= 0) return
-            val a = IntArray(2); aiBtn.getLocationInWindow(a)
-            val b = IntArray(2); exportBtn.getLocationInWindow(b)
-            val r = IntArray(2); root.getLocationInWindow(r)
-            val left = a[0] - r[0]
-            val top = a[1] - r[1]
-            val right = b[0] + exportBtn.width - r[0]
-            val bottom = a[1] + aiBtn.height - r[1]
-            val lp = hot.layoutParams as android.widget.FrameLayout.LayoutParams
-            // 上下左右各外扩几 dp，把按钮之间的缝隙也包进来
-            val l = left - dp2(3)
-            val t = top - dp2(5)
-            val w = (right - left) + dp2(6)
-            val h = (bottom - top) + dp2(10)
-            // 值没变就别重新赋值：否则 layout → place → layout 会来回抖
-            if (lp.leftMargin != l || lp.topMargin != t || lp.width != w || lp.height != h) {
-                lp.leftMargin = l
-                lp.topMargin = t
-                lp.width = w
-                lp.height = h
-                hot.layoutParams = lp
-            }
-            hot.visibility = if (topBar.visibility == View.VISIBLE) View.VISIBLE else View.GONE
-        }
-        aiBtn.post { place() }
-        root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> place() }
-        aiBtn.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> place() }
     }
 
     /** 把 BPM / 偏移 / 难度写回项目标签（主界面回来时同步显示） */
@@ -3753,7 +3767,9 @@ class RecordActivity : Activity() {
         )
         for (v in views) {
             if (v.visibility != View.VISIBLE) continue
-            v.getLocationInWindow(chatLoc)
+            // ★ 传进来的是 rawX/rawY（屏幕坐标），这里也必须用 getLocationOnScreen，
+            //   用 getLocationInWindow 在有状态栏/分屏时会差一截，判定区就偏了。
+            v.getLocationOnScreen(chatLoc)
             if (x >= chatLoc[0] && x <= chatLoc[0] + v.width &&
                 y >= chatLoc[1] && y <= chatLoc[1] + v.height) return true
         }
@@ -4348,14 +4364,36 @@ class RecordActivity : Activity() {
         } catch (_: Exception) {}
     }
 
-    private fun saveDraft() {
-        val f = draftFile ?: return
-        val parent = f.parentFile ?: return
-        try {
+    /** 把当前谱面写进草稿文件；写成功返回 true（写失败不再静默：调用方要能提示） */
+    private fun saveDraft(): Boolean {
+        val f = draftFile ?: return false
+        val parent = f.parentFile ?: return false
+        return try {
             if (!parent.exists()) parent.mkdirs()
             f.writeText(recordView.saveDraft())
-            chartDirty = false               // 已经写盘：之后没改动就退出不再弹窗
-        } catch (_: Exception) {}
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * 「保存」按钮。
+     *
+     * ★ 以前是 `if (chartDirty) saveDraft()`：chartDirty 只由 onChartChanged 置位
+     *   （应用远端草稿、应用 AI 草稿等路径会抑制它），一旦没置位，点保存既不写盘、
+     *   也不给任何提示 —— 用户看到的就是"按钮点不动 / 点了没保存"。保存本身是幂等的，直接写。
+     * ★ 它和退出弹窗互相独立：点一次保存 = 把**这一刻**的谱面落盘；
+     *   之后继续改的部分，退出时选「不保存」就不落盘（留在上一次保存那份），
+     *   选「保存」才连同后面的改动一起写。
+     */
+    private fun onSaveButton() {
+        val ok = saveDraft()
+        saveFlashText = if (ok) "保存成功" else "保存失败"
+        saveFlashUntil = SystemClock.uptimeMillis() + 1000L
+        refreshInfo()
+        handler.removeCallbacks(saveFlashClear)
+        handler.postDelayed(saveFlashClear, 1000L)
     }
 
     /** 毫秒 → HH:MM:SS（时:分:秒） */
@@ -4392,6 +4430,11 @@ class RecordActivity : Activity() {
             return
         }
         txtInfo.visibility = android.view.View.VISIBLE
+        // 刚点过「保存」：这 1 秒内这行字固定显示结果（期间的其它 refreshInfo 不许覆盖）
+        if (SystemClock.uptimeMillis() < saveFlashUntil) {
+            txtInfo.text = saveFlashText
+            return
+        }
         val segTxt = if (meta.bpmSegments.size > 1) "（" + meta.bpmSegments.size + " 段）" else ""
         if (recordView.editMode) {
             val ln = if (recordView.lineCount > 1) " · 线" + (recordView.activeLineIndex + 1) + "/" + recordView.lineCount else ""
@@ -5165,10 +5208,10 @@ class RecordActivity : Activity() {
         if (chatDrawer?.isOpen == true) { chatDrawer?.close(); return }
         // AI 抽屉开着：返回键先收起抽屉
         if (::aiDrawer.isInitialized && aiDrawer.isOpen) { aiDrawer.close(); return }
-        // 遮罩被隐藏时，返回键先把它恢复出来（再按一次才问保存/退出）
+        // 遮罩被隐藏时，返回键先把它恢复出来（再按一次才问保存/退出）。
+        // ★ 恢复要落盘：不然退出后重进又是隐藏的，和用户刚才看见的状态对不上。
         if (recordView.hideBars) {
-            recordView.hideBars = false
-            refreshBarsButton()
+            setHideBars(false, persist = true)
             return
         }
         if (exitAfterExport) { saveDraft(); super.onBackPressed(); return }
@@ -5253,8 +5296,44 @@ class RecordActivity : Activity() {
         super.onPause()
     }
 
+    /**
+     * 全屏（隐藏状态栏/导航栏）。
+     * ★ 旧 flag + Android 11+ 的新接口各来一遍：targetSdk 35 强制 edge-to-edge 之后，
+     *   部分机型（Android 15）只靠旧 flag 收不掉状态栏，它就压在顶部遮罩上，
+     *   按钮看得见却点不到 —— 用户报的「保存 / 其他点不到」。
+     *   下拉通知栏 / 从别的界面回来会重新显示系统栏，所以 onWindowFocusChanged 里也要再调一次。
+     */
+    private fun applyFullscreen() {
+        window.decorView.systemUiVisibility =
+            View.SYSTEM_UI_FLAG_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+            View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                window.insetsController?.apply {
+                    hide(
+                        android.view.WindowInsets.Type.statusBars() or
+                            android.view.WindowInsets.Type.navigationBars()
+                    )
+                    systemBarsBehavior =
+                        android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) applyFullscreen()
+    }
+
     override fun onResume() {
         super.onResume()
+        // 从系统栏被临时拉出来 / 从别的界面回来时，重新要一次 inset（安全边跟着变）
+        findViewById<View>(android.R.id.content)?.requestApplyInsets()
         handler.postDelayed(ticker, 120)
     }
 

@@ -1,6 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
-<shape xmlns:android="http://schemas.android.com/apk/res/android"
-    android:shape="rectangle">
-    <solid android:color="#10141F" />
-    <corners android:radius="12dp" />
-</shape>
+<!-- 深色按钮底：按下时提亮一档。
+     以前是纯 shape，按下去没有任何视觉反馈，手机上很容易觉得"按钮点不动"。 -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_pressed="true">
+        <shape android:shape="rectangle">
+            <solid android:color="#232C42" />
+            <corners android:radius="12dp" />
+        </shape>
+    </item>
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="#10141F" />
+            <corners android:radius="12dp" />
+        </shape>
+    </item>
+</selector>

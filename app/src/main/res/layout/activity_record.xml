@@ -4,23 +4,6 @@
     android:layout_height="match_parent"
     android:background="#14161E">
 
-    <!-- 隐藏遮罩后，左上角出现的小方块（点击恢复上下遮罩） -->
-    <TextView
-        android:id="@+id/btnShowBars"
-        android:layout_width="26dp"
-        android:layout_height="26dp"
-        android:layout_gravity="top|start"
-        android:layout_marginTop="6dp"
-        android:layout_marginStart="6dp"
-        android:background="#99000000"
-        android:clickable="true"
-        android:focusable="true"
-        android:gravity="center"
-        android:text="≡"
-        android:textColor="#FFFFFF"
-        android:textSize="14sp"
-        android:visibility="gone" />
-
     <com.piezmaker.RecordView
         android:id="@+id/recordView"
         android:layout_width="match_parent"
@@ -571,7 +554,7 @@
             <TextView
                 android:id="@+id/btnBack"
                 android:layout_width="wrap_content"
-                android:layout_height="30dp"
+                android:layout_height="36dp"
                 android:background="@drawable/bg_btn_dark"
                 android:clickable="true"
                 android:focusable="true"
@@ -587,7 +570,7 @@
             <TextView
                 android:id="@+id/btnSave"
                 android:layout_width="wrap_content"
-                android:layout_height="30dp"
+                android:layout_height="36dp"
                 android:layout_marginStart="6dp"
                 android:background="@drawable/bg_btn_dark"
                 android:clickable="true"
@@ -604,7 +587,7 @@
             <TextView
                 android:id="@+id/btnPlayer"
                 android:layout_width="wrap_content"
-                android:layout_height="30dp"
+                android:layout_height="36dp"
                 android:layout_marginStart="6dp"
                 android:background="@drawable/bg_btn_dark"
                 android:clickable="true"
@@ -635,7 +618,7 @@
             <TextView
                 android:id="@+id/btnAi"
                 android:layout_width="wrap_content"
-                android:layout_height="30dp"
+                android:layout_height="36dp"
                 android:layout_marginStart="6dp"
                 android:background="@drawable/bg_btn_transparent"
                 android:clickable="true"
@@ -653,7 +636,7 @@
             <TextView
                 android:id="@+id/btnOther"
                 android:layout_width="wrap_content"
-                android:layout_height="30dp"
+                android:layout_height="36dp"
                 android:layout_marginStart="6dp"
                 android:background="@drawable/bg_btn_transparent"
                 android:clickable="true"
@@ -669,7 +652,7 @@
             <TextView
                 android:id="@+id/btnExport"
                 android:layout_width="wrap_content"
-                android:layout_height="30dp"
+                android:layout_height="36dp"
                 android:layout_marginStart="6dp"
                 android:background="@drawable/bg_btn_transparent"
                 android:clickable="true"
@@ -1367,4 +1350,25 @@
             </GridLayout>
         </ScrollView>
     </FrameLayout>
+
+    <!--
+      隐藏遮罩后，左上角的恢复手柄（点一下把上下遮罩叫回来）。
+      ★ 必须放在所有兄弟的**最后**：FrameLayout 后加的盖在上面，
+        以前它在 RecordView 前面，被整屏的 RecordView 盖住 ⇒ 既看不见也点不到。
+    -->
+    <TextView
+        android:id="@+id/btnShowBars"
+        android:layout_width="44dp"
+        android:layout_height="36dp"
+        android:layout_gravity="top|start"
+        android:layout_marginTop="6dp"
+        android:layout_marginStart="6dp"
+        android:background="#99000000"
+        android:clickable="true"
+        android:focusable="true"
+        android:gravity="center"
+        android:text="≡"
+        android:textColor="#FFFFFF"
+        android:textSize="18sp"
+        android:visibility="gone" />
 </FrameLayout>

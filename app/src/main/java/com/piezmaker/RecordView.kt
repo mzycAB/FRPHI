@@ -875,7 +875,8 @@ class RecordView @JvmOverloads constructor(
         bpmOffsetMs: Double? = null,
         hLines: Int? = null,
         vLines: Int? = null,
-        segments: List<BpmSegment>? = null
+        segments: List<BpmSegment>? = null,
+        lineSpeed: Float? = null
     ) {
         val own = tx == null
         if (own) beginTx()
@@ -886,6 +887,9 @@ class RecordView @JvmOverloads constructor(
             hLines?.let { this.hLines = it.coerceIn(1, 64) }
             vLines?.let { this.vLines = it.coerceIn(1, 64) }
             segments?.let { metaSegMirror = it }
+            // 流速：和面板「流速」输入框完全同一条路径（选中关键帧时改帧，否则改整条线），
+            // 并进同一个撤销步 —— 线的 speed 与项目 meta.speed 要一起回退
+            lineSpeed?.let { this.lineSpeed = clampLineSpeed(it) }
         } finally {
             if (own) endTx()
         }
@@ -894,7 +898,7 @@ class RecordView @JvmOverloads constructor(
 
     /** 谱面级参数的当前快照（BPM 分段只存引用，列表很小） */
     private fun metaSnapNow() =
-        UndoEntry.MetaSnap(bpm, bpmOffsetMs, hLines, vLines, metaSegMirror)
+        UndoEntry.MetaSnap(bpm, bpmOffsetMs, hLines, vLines, metaSegMirror, activeLine.speed)
 
     /**
      * 载入谱面时同步一次多 BPM 分段镜像（不进撤销栈）。
@@ -7453,32 +7457,48 @@ class RecordView @JvmOverloads constructor(
             val needBlue = !playMode && markReverse && !n.above
             val needGreen = !playMode && n.fake && ghostFrame
             val isSel = sel != null && i in sel
+            // 框的尺寸按这颗音符**实际画出来的贴图**现算：正好包住它，再多 3~4dp 边（用户点名）
+            if (needBlue || needGreen || isSel || (tilt && overlapFrame && !playMode)) {
+                noteFrameHalfInto(n, now, l, cellW, isDh(i))
+            }
+            val fw = frameHalf[0]
+            val fh = frameHalf[1]
+            // ---- 框中框：里面那圈 = 音符正常大小，外面那圈往外长一个描边宽 ----
+            // 两圈边线正好贴住（inner 外沿 = outer 内沿），中间不留缝。
+            // 以前反过来（外面不动、里面缩到 0.55/0.76），用户点名要改。
+            val inner = needBlue || needGreen
+            val fwOut = if (inner) fw + frameStroke() else fw
+            val fhOut = if (inner) fh + frameStroke() else fh
+            var framed = false          // 已经画过外框（斜置的双色框）就别再补一层红框，否则双色被盖成纯红
             if (tilt) {
                 noteScreenPosInto(n, now, lcX, lcY, rot, scratchPos)
                 val fx = scratchPos[0]
                 val fy = scratchPos[1]
                 val fRot = -rot + (if (n.above) 0f else 180f) + 45f
-                // 内层蓝/绿缩小，外面套橙框（选中时：左上红 + 右下橙）
-                if (needBlue || needGreen) {
-                    drawFlagFrames(canvas, fx, fy, cellW, fRot, needBlue, needGreen, scale = 0.55f)
+                // 内层蓝/绿保持原大小，外面套橙框（选中时：左上红 + 右下橙）
+                if (inner) {
+                    drawFlagFrames(canvas, fx, fy, fw, fh, fRot, needBlue, needGreen, scale = 1f)
                 }
                 if (overlapFrame && !playMode) {
-                    if (isSel) drawSplitFrame(canvas, fx, fy, cellW, fRot, 0xFFFF5252.toInt(), COLOR_OVERLAP, 1f)
-                    else drawNoteFrame(canvas, fx, fy, cellW, fRot, COLOR_OVERLAP, 1f)
+                    if (isSel) drawSplitFrame(canvas, fx, fy, fwOut, fhOut, fRot, 0xFFFF5252.toInt(), COLOR_OVERLAP, 1f)
+                    else drawNoteFrame(canvas, fx, fy, fwOut, fhOut, fRot, COLOR_OVERLAP, 1f)
+                    framed = true
                 } else if (isSel) {
-                    drawSelectFrame(canvas, fx, fy, cellW, fRot)
+                    drawSelectFrame(canvas, fx, fy, fwOut, fhOut, fRot)
+                    framed = true
                 }
-            } else if (needBlue || needGreen) {
+            } else if (inner) {
                 noteScreenPosInto(n, now, lcX, lcY, rot, scratchPos)
                 drawFlagFrames(
-                    canvas, scratchPos[0], scratchPos[1], cellW,
+                    canvas, scratchPos[0], scratchPos[1], fw, fh,
                     -rot + if (n.above) 0f else 180f,
-                    needBlue, needGreen, scale = if (isSel) 0.76f else 1f
+                    needBlue, needGreen, scale = 1f
                 )
             }
-            if (isSel) {
+            if (isSel && !framed) {
                 noteScreenPosInto(n, now, lcX, lcY, rot, scratchPos)
-                drawSelectFrame(canvas, scratchPos[0], scratchPos[1], cellW, -rot + if (n.above) 0f else 180f)
+                drawSelectFrame(canvas, scratchPos[0], scratchPos[1], fwOut, fhOut,
+                    -rot + if (n.above) 0f else 180f)
             }
         }
 
@@ -7694,7 +7714,7 @@ class RecordView @JvmOverloads constructor(
                 val yl = noteLocalY(l, n, n.startMs, now)
                 val px = lcX + xl * cosA - yl * sinA
                 val dx = x - px
-                // 斜置（重叠）的音符框更大，命中范围也跟着放大（和橙框一样大），否则点橙框选不中
+                // 斜置（重叠）的音符框跟着转 45°，命中范围一并放大，否则点橙框选不中
                 val limit = if (i < ovN && ov[i]) noteW * 0.85f else baseHit
                 if (Math.abs(dx) > limit) continue          // 横向就不在范围内，不用再算 y
                 val dy = y - (lcY + xl * sinA + yl * cosA)
@@ -7706,27 +7726,28 @@ class RecordView @JvmOverloads constructor(
         return best
     }
 
-    /** 红框矩形：与 drawSelectFrame 完全一致，保证"看到的框"就是"能点的框" */
-    private fun drawSelectFrame(canvas: Canvas, x: Float, y: Float, cellW: Float, rot: Float = 0f) {
-        drawNoteFrame(canvas, x, y, cellW, rot, 0xFFFF5252.toInt())
+    /** 红框（选中）：和 [drawNoteFrame] 完全同一套几何 */
+    private fun drawSelectFrame(canvas: Canvas, x: Float, y: Float, halfW: Float, halfH: Float, rot: Float = 0f) {
+        drawNoteFrame(canvas, x, y, halfW, halfH, rot, 0xFFFF5252.toInt())
     }
 
     /**
      * 音符外框（红=选中 / 蓝=反面 / 绿=幽灵 / 橙=重叠）。
+     * [halfW]/[halfH] 由 [noteFrameHalfInto] 按贴图实际尺寸算好：框只比音符大几 dp。
      * [scale] 用来"被别的框套住时缩小一点"，免得几个框完全重合看不出来。
      */
     private fun drawNoteFrame(
-        canvas: Canvas, x: Float, y: Float, cellW: Float, rot: Float,
+        canvas: Canvas, x: Float, y: Float, halfW0: Float, halfH0: Float, rot: Float,
         color: Int, scale: Float = 1f
     ) {
         canvas.save()
         canvas.translate(x, y)
         canvas.rotate(rot)                       // 框跟随判定线旋转
         livePaint.style = Paint.Style.STROKE
-        livePaint.strokeWidth = dp(3f)
+        livePaint.strokeWidth = frameStroke()
         livePaint.color = color
-        val halfW = cellW * 0.72f * scale
-        val halfH = dp(18f) * scale
+        val halfW = halfW0 * scale
+        val halfH = halfH0 * scale
         // 直角框（用户点名：音符的红/橙/蓝/绿/混合框都不要圆角）
         canvas.drawRect(-halfW, -halfH, halfW, halfH, livePaint)
         livePaint.style = Paint.Style.FILL
@@ -7735,11 +7756,11 @@ class RecordView @JvmOverloads constructor(
 
     /** 对角双色框：左上 [colorA]、右下 [colorB] */
     private fun drawSplitFrame(
-        canvas: Canvas, x: Float, y: Float, cellW: Float, rot: Float,
+        canvas: Canvas, x: Float, y: Float, halfW0: Float, halfH0: Float, rot: Float,
         colorA: Int, colorB: Int, scale: Float = 1f
     ) {
-        val halfW = cellW * 0.72f * scale
-        val halfH = dp(18f) * scale
+        val halfW = halfW0 * scale
+        val halfH = halfH0 * scale
         var sc = canvas.save()
         canvas.translate(x, y)
         canvas.rotate(rot)
@@ -7749,7 +7770,7 @@ class RecordView @JvmOverloads constructor(
         pathTmp.lineTo(-halfW, halfH)
         pathTmp.close()
         canvas.clipPath(pathTmp)
-        drawNoteFrame(canvas, 0f, 0f, cellW, 0f, colorA, scale)
+        drawNoteFrame(canvas, 0f, 0f, halfW0, halfH0, 0f, colorA, scale)
         canvas.restoreToCount(sc)
         sc = canvas.save()
         canvas.translate(x, y)
@@ -7760,21 +7781,67 @@ class RecordView @JvmOverloads constructor(
         pathTmp.lineTo(-halfW, halfH)
         pathTmp.close()
         canvas.clipPath(pathTmp)
-        drawNoteFrame(canvas, 0f, 0f, cellW, 0f, colorB, scale)
+        drawNoteFrame(canvas, 0f, 0f, halfW0, halfH0, 0f, colorB, scale)
         canvas.restoreToCount(sc)
     }
 
     /** 蓝（反向）/绿（幽灵）/两个都有（左上蓝 + 右下绿） */
     private fun drawFlagFrames(
-        canvas: Canvas, x: Float, y: Float, cellW: Float, rot: Float,
+        canvas: Canvas, x: Float, y: Float, halfW: Float, halfH: Float, rot: Float,
         blue: Boolean, green: Boolean, scale: Float = 1f
     ) {
         if (!blue && !green) return
         if (blue && green) {
-            drawSplitFrame(canvas, x, y, cellW, rot, COLOR_REVERSE, COLOR_GHOST, scale)
+            drawSplitFrame(canvas, x, y, halfW, halfH, rot, COLOR_REVERSE, COLOR_GHOST, scale)
         } else {
-            drawNoteFrame(canvas, x, y, cellW, rot, if (blue) COLOR_REVERSE else COLOR_GHOST, scale)
+            drawNoteFrame(canvas, x, y, halfW, halfH, rot, if (blue) COLOR_REVERSE else COLOR_GHOST, scale)
         }
+    }
+
+    /** 框的描边宽度：也是「框中框」外圈往外长的量（外圈内沿正好贴住内圈外沿） */
+    private var frameStrokePx = -1f
+    private fun frameStroke(): Float {
+        if (frameStrokePx < 0f) frameStrokePx = dp(2.5f)
+        return frameStrokePx
+    }
+
+    /** 框的半宽/半高（复用一个 FloatArray，别每帧每音符都 new） */
+    private val frameHalf = FloatArray(2)
+
+    /**
+     * 按这颗音符**此刻实际画出来的贴图**算框的尺寸，再各留几 dp 边。
+     *
+     * 以前是死值（cellW 的 0.72 倍宽、18dp 高）：拿 105dp 宽的音符来说，框有 151×36dp，
+     * 比音符大出一大圈（用户报的"框太大，要正好框住音符稍微大一点"）。
+     * 现在宽度 = 音符宽度（含 size / ctrl.size / 双押贴图缩放），高度 = 贴图自身高宽比 × 宽度。
+     * 长条贴图会被拉成很长一条，框只包住头部那一段。
+     */
+    private fun noteFrameHalfInto(n: RecordedNote, now: Long, l: Line, cellW: Float, isDouble: Boolean) {
+        val base = cellW * n.size * ctrlSizeOf(l, n, now)
+        val bmp: Bitmap?
+        val wMul: Float
+        when (n.type) {
+            1 -> { bmp = if (isDouble) tapMh ?: tapBmp else tapBmp; wMul = if (isDouble) tapMhScale else 1f }
+            3 -> { bmp = if (isDouble) flickMh ?: flickBmp else flickBmp; wMul = if (isDouble) flickMhScale else 1f }
+            4 -> { bmp = if (isDouble) dragMh ?: dragBmp else dragBmp; wMul = if (isDouble) dragMhScale else 1f }
+            else -> { bmp = if (isDouble) holdMh ?: holdBmp else holdBmp; wMul = if (isDouble) holdMhScale else 1f }
+        }
+        val w = base * wMul
+        val h = when (n.type) {
+            2 -> w * 0.28f        // 长条：只框头部
+            else -> {
+                val aspect = if (bmp != null && bmp.width > 0) {
+                    bmp.height.toFloat() / bmp.width
+                } else when (n.type) {
+                    3 -> 172f / 998f
+                    4 -> 50f / 948f
+                    else -> 100f / 998f
+                }
+                w * aspect
+            }
+        }
+        frameHalf[0] = w / 2f + dp(4f)
+        frameHalf[1] = h / 2f + dp(3f)
     }
 
     /** 判定线编辑 UI：中心白色方框、旋转箭头、关键帧方块、左侧时间条 */
