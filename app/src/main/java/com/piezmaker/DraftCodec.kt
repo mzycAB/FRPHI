@@ -46,7 +46,9 @@ object DraftCodec {
         /** 空噪域图层声明（层里还没有块时也要显示；NL 行） */
         val declaredNoiseLayers: Set<String> = emptySet(),
         /** 视频背景（Phira extra.json 的 videos） */
-        val videos: List<VideoBg> = emptyList()
+        val videos: List<VideoBg> = emptyList(),
+        /** Phira extra.json 的 effects（异象）原始 JSON 数组文本；只做原样保存/导出，不编辑 */
+        val extraEffects: String = ""
     ) {
         /** 兼容旧调用：主判定线的关键帧/姿态/流速 */
         val keyframes: List<LineKeyframe> get() = lines.firstOrNull()?.keyframes ?: emptyList()
@@ -63,10 +65,18 @@ object DraftCodec {
         noise: List<NoiseArea> = emptyList(),
         declaredLayers: Set<Int> = emptySet(),
         declaredNoiseLayers: Set<String> = emptySet(),
-        videos: List<VideoBg> = emptyList()
+        videos: List<VideoBg> = emptyList(),
+        /** Phira extra.json 的 effects（异象）：原样存一行，导出时原样写回 */
+        extraEffects: String = ""
     ): String {
         val sb = StringBuilder(160 + notes.size * 34 + lines.sumOf { it.keyframes.size } * 34)
         sb.append(HEADER).append('\n')
+        if (extraEffects.isNotBlank()) {
+            // 压成一行（原始 JSON 可能带换行）；解析失败就原样存，导出时也不算丢
+            val oneLine = runCatching { JSONArray(extraEffects).toString() }
+                .getOrDefault(extraEffects).replace('\n', ' ').replace('\r', ' ')
+            sb.append("EF ").append(oneLine).append('\n')
+        }
         // LL <图层值>：空图层声明（没有任何判定线的图层，左滑新建按钮加的）
         for (z in declaredLayers) sb.append("LL ").append(z).append('\n')
         // NL <layerId>：空噪域图层声明（层里没有块时也要显示；层 id 可以带空格，取整行剩余）
@@ -285,6 +295,8 @@ object DraftCodec {
         val declaredNoise = LinkedHashSet<String>()
         // 视频背景（VB 行）
         val videos = ArrayList<VideoBg>()
+        // Phira extra.json effects（异象）：原样保存的 JSON 数组
+        var extraEffects = ""
         // 旧草稿的 K 行没有 scaleX/scaleY：等全部行读完（LS/LP/LT 可能在 K 之后）再回填整条线的缩放
         val kfNeedGlobalScale = ArrayList<Pair<Line, Int>>()
 
@@ -303,6 +315,8 @@ object DraftCodec {
                 "NA" -> runCatching { JSONObject(rest) }.getOrNull()?.let { noiseRaw.add(it) }
                 // NL <layerId>：空噪域图层声明（层里还没有块）
                 "NL" -> rest.trim().takeIf { it.isNotEmpty() }?.let { declaredNoise.add(it) }
+                // EF <JSON数组>：Phira extra.json 的 effects（异象），只存不改
+                "EF" -> extraEffects = rest.trim()
                 // VB 开始ms 缩放方式 透明度 昏暗度 文件名 —— 视频背景
                 "VB" -> {
                     val p = rest.split(' ', limit = 5)
@@ -597,7 +611,7 @@ object DraftCodec {
         // 这只影响编辑器里的预览框位置；导出永远走 raw（原始 JSON），不会错位。
         val noise = if (noiseRaw.isEmpty()) emptyList() else
             NoiseArea.parseAllAuto(JSONArray(noiseRaw))
-        return Draft(list, fixed, clipEntries, noise, declared, declaredNoise, videos)
+        return Draft(list, fixed, clipEntries, noise, declared, declaredNoise, videos, extraEffects)
     }
 
     // ------------------------------------------------------------------ 旧 JSON

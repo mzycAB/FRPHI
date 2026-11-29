@@ -214,6 +214,12 @@ class RecordView @JvmOverloads constructor(
      */
     val videos: MutableList<VideoBg> = mutableListOf()
 
+    /**
+     * Phira `extra.json` 的 `effects`（异象）原始 JSON 数组文本。
+     * FRPHI 只负责**原样保留/导出**，不渲染、不编辑、不新建；任何改动谱面的操作都不能把它清掉。
+     */
+    var extraEffects: String = ""
+
     /** 当前选中的视频背景下标（-1 = 没选）；选中后 Activity 会弹出属性输入框 */
     var videoIndex: Int = -1
         private set
@@ -1320,39 +1326,6 @@ class RecordView @JvmOverloads constructor(
     }
 
     /**
-     * 整谱替换（AI 写谱 / 修谱 / 缤纷）之后，把「替换前」的谱面记成一步撤销，
-     * 这样普通的「撤销」按钮也能回退 AI 的改动（applyDraft 本身会清空撤销栈）。
-     */
-    fun seedUndoForReplace(beforeDraft: String): Boolean {
-        val d = DraftCodec.decode(beforeDraft) ?: return false
-        val e = UndoEntry()
-        // 撤销是**逆序**重放：先删掉当前音符，再按原下标插回替换前的音符。
-        // 因此存储顺序必须是：替换前音符（下标倒序）在前，当前音符在后。
-        for (i in d.notes.indices.reversed()) e.noteRemoved(i, d.notes[i])
-        for (n in notes) e.noteAdded(n)
-        e.linesBefore = d.lines.map { it.snapshot() }
-        e.layersBefore = LinkedHashSet(d.declaredLayers)
-        // 噪域图层：空层声明 + 按草稿里的块顺序重建层顺序（撤销后要原样回来）
-        val noiseOrder = LinkedHashSet<String>()
-        for (a in d.noise) noiseOrder.add(a.layerId)
-        noiseOrder.addAll(d.declaredNoiseLayers)
-        e.noiseBefore = UndoEntry.NoiseSnap(
-            ArrayList(d.noise),
-            LinkedHashSet(d.declaredNoiseLayers),
-            ArrayList(noiseOrder)
-        )
-        e.videosBefore = UndoEntry.VideoSnap(d.videos.map { v -> v.copy() })
-        // 旧草稿里也带剪贴板：撤销 AI 整谱替换时一起还原（applyDraft 会 loadClipEntries）
-        e.clipBefore = d.clip
-        e.activeLineBefore = activeLineId
-        undoStack.addLast(e)
-        while (undoStack.size > UNDO_LIMIT) undoStack.removeFirst()
-        trimHistoryBudget()     // 整谱替换的一步最大，必须按预算裁（big song 一步就几十万引用）
-        redoStack.clear()
-        return true
-    }
-
-    /**
      * AI 一整轮改动的「改动前」状态（内存快照）。
      *
      * 以前是上层先 `saveDraft()` 把整份谱面 encode 成草稿字符串（大谱面几 MB），
@@ -1404,7 +1377,7 @@ class RecordView @JvmOverloads constructor(
 
     /**
      * AI 一轮改动结束、且**确实改了谱面**时调用：把快照打包成一步撤销（和手改的步骤同一条历史）。
-     * 构建方式和 [seedUndoForReplace] 一致（逆序重放：先删当前音符，再按原下标插回旧音符）。
+     * 构建方式：逆序重放（先删当前音符，再按原下标插回旧音符）。
      */
     fun commitPendingUndo() {
         val old = pendingNotes ?: return
@@ -2304,6 +2277,8 @@ class RecordView @JvmOverloads constructor(
      */
     fun startPlaySession(startAtMs: Long = playMs()) {
         playMode = true
+        // 异象：打歌前解析一次（编辑界面不渲染，只在 playMode 里用）
+        fxRenderer.update(extraEffects, metaSegMirror, bpm)
         // 打歌时退出噪域编辑（编辑视图的平移缩放不能带进 Autoplay）
         if (noiseEditActive) stopNoiseEdit()
         noiseCreatePending = false
@@ -2372,6 +2347,8 @@ class RecordView @JvmOverloads constructor(
     // ----- 绘制资源 -----
     private var bgBitmap: Bitmap? = null
     private var bgDst: RectF? = null
+    /** Phira effects（异象）渲染器：只在打歌模式用，编辑界面不渲染 */
+    private val fxRenderer = PezEffectRenderer()
     /** 打歌时用的"模糊背景"（原图缩小到 1/20，再用双线性放大 → 和 Phira 一样的柔和模糊） */
     @Volatile private var bgBlurSmall: Bitmap? = null
     private val gridPaint = Paint().apply { color = intColor(0x66FFFFFF); strokeWidth = 2f }
@@ -2931,11 +2908,15 @@ class RecordView @JvmOverloads constructor(
     }
 
     // ------------------------------------------------------------ 绘制
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
+    override fun onDraw(outerCanvas: Canvas) {
+        super.onDraw(outerCanvas)
         val w = width.toFloat()
         val h = height.toFloat()
         if (w <= 0 || h <= 0) return
+        val now = playMs()
+        // 异象只在打歌（Autoplay / PLAY / 自己打）渲染；编辑界面完全不碰
+        val useFx = playMode && fxRenderer.hasActive(now)
+        var canvas = if (useFx) fxRenderer.begin(width, height) else outerCanvas
         // 遮罩高度每帧取一次（布局时序靠不住，见 maskBandsProvider 的注释）
         refreshMaskBands()
 
@@ -2960,7 +2941,7 @@ class RecordView @JvmOverloads constructor(
         }
 
         // 视频背景：画在背景图之上、判定线/音符之下（Phira 里也是全屏背景层）
-        if (videos.isNotEmpty()) drawVideoBackgrounds(canvas, playMs(), w, h)
+        if (videos.isNotEmpty()) drawVideoBackgrounds(canvas, now, w, h)
 
         // 噪域编辑：整个谱面内容跟着"平移 + 居中缩放"一起变换（HUD/侧边面板不参与）
         val noiseView = noiseEditActive
@@ -2970,7 +2951,6 @@ class RecordView @JvmOverloads constructor(
             canvas.scale(noiseViewZoom, noiseViewZoom, w / 2f, h / 2f)
         }
 
-        val now = playMs()
         // 网格/交互换算用"活动判定线"的瞬时比例（有变速时这也是它此刻的视觉比例）
         pxPerMs = linePxPerMs(activeLine, now)
         // 打歌：**先判定再画** —— 这一帧刚过线的音符当帧就不再画，
@@ -3065,10 +3045,12 @@ class RecordView @JvmOverloads constructor(
             val editingThis = lineEditActive && isActive
             // RPE extended.colorEvents：谱面自带的线颜色（以前整段忽略，带颜色的线永远变白）
             val cAt = l.colorAt(now)
+            // 打歌（Autoplay / 自己打 / PLAY / 联机写方）时所有判定线同亮度：
+            // 「线高亮」只属于编辑界面，不能在播放里出现一条亮、其它线变暗。
             linePaint.color = when {
                 editingThis -> intColor(0xFFFFEB3B)
                 cAt != null -> 0xFF000000.toInt() or cAt
-                isActive -> Color.WHITE
+                !editMode || isActive -> Color.WHITE
                 dimmed -> intColor(0x44FFFFFF)
                 else -> intColor(0x99FFFFFF)
             }
@@ -3180,7 +3162,7 @@ class RecordView @JvmOverloads constructor(
             // 制作线显示=隐藏时，这些短竖线和中心刻度全部不画
             // 图片线/文字线不画（它们是"素材"，画上刻度只会挡住图）
             if (gridMode != 3 && l.kind == LineKind.Normal) {
-                gridPaint.alpha = if (isActive) 50 else if (dimmed) 16 else 26
+                gridPaint.alpha = if (!editMode) 26 else if (isActive) 50 else if (dimmed) 16 else 26
                 for (k in 1 until vLines) {
                     val x = cellW * k - w / 2f
                     canvas.drawLine(x, -dp(16f), x, dp(16f), gridPaint)
@@ -3189,7 +3171,7 @@ class RecordView @JvmOverloads constructor(
                 canvas.drawLine(0f, -dp(12f), 0f, dp(12f), gridPaint)
                 // 竖向放置线：在判定线自己的坐标系里画（旋转时跟着转）；
                 // placeLinesAll=true 时每条判定线都画，否则只画选中的那条
-                if (showV && (placeLinesAll || isActive)) {
+                if (showV && editMode && (placeLinesAll || isActive)) {
                     gridPaint.alpha = 32
                     gridPaint.strokeWidth = dp(1.5f)
                     val cover = h * 1.2f
@@ -3203,8 +3185,8 @@ class RecordView @JvmOverloads constructor(
             }
             canvas.restore()
 
-            // 多条线时标个号，方便区分（活动线高亮）；打歌时不画（Phira 没有这些编号）
-            if (multi && !playMode) {
+            // 多条线时标个号，方便区分（活动线高亮）；只属于编辑界面，打歌/播放中不画
+            if (multi && editMode) {
                 beatNumPaint.textSize = dp(11f)
                 beatNumPaint.style = Paint.Style.FILL
                 beatNumPaint.color = when {
@@ -3382,6 +3364,13 @@ class RecordView @JvmOverloads constructor(
         if (noiseEditActive) drawNoiseTimeBar(canvas, now, h)
 
         // 上下遮罩带子在音符之前就画完了（见 drawMaskBand），这里不再盖一层
+
+        // 异象：把刚才画到离屏上的打歌画面做效果，再贴回真正屏幕；
+        // HUD / 抽屉在贴回之后画，所以不会被异象扭曲。
+        if (useFx) {
+            fxRenderer.end(outerCanvas, now)
+            canvas = outerCanvas
+        }
 
         // 打歌 HUD（判定已在帧首做完了）
         if (playMode) drawJudgeOverlay(canvas, now, w, h)
@@ -5491,6 +5480,7 @@ class RecordView @JvmOverloads constructor(
         for (l in videoLoaders.values) l.close()
         videoLoaders.clear()
         videoFrameAt.clear()
+        fxRenderer.release()
         super.onDetachedFromWindow()
     }
 
@@ -9755,7 +9745,10 @@ class RecordView @JvmOverloads constructor(
     /** 序列化草稿（DraftCodec：StringBuilder 逐行写，1 万音符 ~10ms，org.json 要上百毫秒） */
     /** 剪贴板不写进草稿：退出编辑后一律清空（用户要求） */
     fun saveDraft(): String =
-        DraftCodec.encode(lines, notes, emptyList(), noiseAreas, declaredLayers, declaredNoiseLayers, videos)
+        DraftCodec.encode(
+            lines, notes, emptyList(), noiseAreas, declaredLayers, declaredNoiseLayers, videos,
+            extraEffects
+        )
 
     /** 联机同步用：在**主线程**抓一份引用快照（只浅拷贝 List，不拼字符串），
      * 返回可以丢到后台线程调用的 encoder。
@@ -9771,7 +9764,8 @@ class RecordView @JvmOverloads constructor(
         val dl = HashSet(declaredLayers)
         val dnl = HashSet(declaredNoiseLayers)
         val vd = videos.map { it.copy() }
-        return { DraftCodec.encode(l, n, c, na, dl, dnl, vd) }
+        val ef = extraEffects
+        return { DraftCodec.encode(l, n, c, na, dl, dnl, vd, ef) }
     }
 
     /** 加载草稿（文本 v2/v3 或旧的 JSON 格式都能读） */
@@ -9834,6 +9828,8 @@ class RecordView @JvmOverloads constructor(
         videos.clear()
         videos.addAll(d.videos)
         resolveVideoPaths()
+        // effects（异象）不在编辑器里修改，整份载入时按草稿原样接回来
+        extraEffects = d.extraEffects
         videoIndex = -1
         invalidateVideoRows()
         if (d.clip.isNotEmpty()) loadClipEntries(d.clip)   // 联机同步的剪贴板

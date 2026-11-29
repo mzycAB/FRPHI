@@ -32,6 +32,8 @@ object AiChart {
         val declaredNoiseLayers: Set<String> = emptySet(),
         /** 视频背景：AI 不改它们，但写回草稿时必须带上，否则一整轮 AI 改动会把视频清掉 */
         val videos: List<VideoBg> = emptyList(),
+        /** Phira extra.json effects（异象）：AI 不改，但写回草稿时必须原样带上 */
+        val extraEffects: String = "",
         /** 自动写谱：强制正面音符（above=1）、非假音符 */
         var writeMode: Boolean = false,
         /** 自动写谱：如果 AI 全给了 Tap，套用时按比例补成 Drag/Flick */

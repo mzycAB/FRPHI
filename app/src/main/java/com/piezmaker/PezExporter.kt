@@ -584,7 +584,13 @@ object PezExporter {
      * `bpm` 是必填（prpr 用它换算拍数 → 毫秒），这里按谱面的 BPM 分段原样写，
      * 保证视频开始时间和谱面时间一致。
      */
-    fun buildExtraJson(bpm: Double, bpmSegments: List<BpmSegment>, videos: List<VideoBg>): String {
+    fun buildExtraJson(
+        bpm: Double,
+        bpmSegments: List<BpmSegment>,
+        videos: List<VideoBg>,
+        /** Phira extra.json 的 effects（异象）原始 JSON 数组：原样写回，不解析不修改 */
+        extraEffects: String = ""
+    ): String {
         val segs = BpmTimeline.normalize(bpmSegments, bpm)
             .ifEmpty { listOf(BpmSegment(0L, if (bpm.isFinite() && bpm > 0.0) bpm else 120.0)) }
         val sb = StringBuilder(256)
@@ -613,7 +619,13 @@ object PezExporter {
             if (i != videos.lastIndex) sb.append(",")
             sb.append("\n")
         }
-        sb.append("  ]\n}\n")
+        sb.append("  ]")
+        // effects（异象）：只做原样写回；格式不合法就不写，避免整个 extra.json 让 Phira 读失败
+        val fx = runCatching { org.json.JSONArray(extraEffects).toString() }.getOrNull()
+        if (fx != null && fx != "[]") {
+            sb.append(",\n  \"effects\": ").append(fx)
+        }
+        sb.append("\n}\n")
         return sb.toString()
     }
 
@@ -630,6 +642,10 @@ object PezExporter {
         dest: File,
         noiseAreas: List<NoiseArea> = emptyList(),
         videos: List<VideoBg> = emptyList(),
+        /** Phira extra.json effects（异象）：原样写回，不修改 */
+        extraEffects: String = "",
+        /** 异象自定义 shader 所在的项目导入目录（null = 不打包自定义 shader） */
+        extraAssetsDir: File? = null,
         /** 进度回调 0~100（在调用线程上回调；Activity 负责切回 UI 线程） */
         onProgress: ((Int) -> Unit)? = null
     ): Boolean {
@@ -698,11 +714,16 @@ object PezExporter {
             }
             onProgress?.invoke(86)
 
-            // 5. 视频背景：extra.json（Phira prpr 的扩展特性）+ 视频文件
-            if (packedVideos.isNotEmpty()) {
+            // 5. 视频背景 + 异象：extra.json（Phira prpr 的扩展特性）
+            //    有 effects 但没有任何视频时也必须写 extra.json，否则异象会在导出时丢掉。
+            val hasEffects = runCatching {
+                org.json.JSONArray(extraEffects).length() > 0
+            }.getOrDefault(false)
+            if (packedVideos.isNotEmpty() || hasEffects) {
                 zos.putNextEntry(ZipEntry("extra.json"))
                 zos.write(
-                    buildExtraJson(meta.bpm, meta.bpmSegments, packedVideos).toByteArray(Charsets.UTF_8)
+                    buildExtraJson(meta.bpm, meta.bpmSegments, packedVideos, extraEffects)
+                        .toByteArray(Charsets.UTF_8)
                 )
                 zos.closeEntry()
                 for ((i, v) in packedVideos.withIndex()) {
@@ -711,6 +732,18 @@ object PezExporter {
                     File(v.localPath).inputStream().use { it.copyTo(zos, 64 * 1024) }
                     zos.closeEntry()
                     onProgress?.invoke(88 + (i + 1) * 10 / packedVideos.size)
+                }
+                // 异象自定义 shader：按 effects 里的原路径（去掉开头的 /）写回包内
+                if (extraAssetsDir != null) {
+                    for (p in PezEffects.shaderPaths(extraEffects)) {
+                        val f = File(extraAssetsDir, PezEffects.assetName(p))
+                        if (!f.exists() || f.length() <= 0L) continue
+                        val entry = PezEffects.safeEntry(p)
+                        if (entry.isEmpty() || !packed.add(entry)) continue
+                        zos.putNextEntry(ZipEntry(entry))
+                        f.inputStream().use { it.copyTo(zos, 64 * 1024) }
+                        zos.closeEntry()
+                    }
                 }
             }
 

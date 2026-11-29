@@ -137,7 +137,11 @@ class MainActivity : Activity() {
         val lines: List<Line>,
         val notes: List<RecordedNote>,
         /** 噪域：导出时按当前字段写回 blockAreaList（编辑过则带 _frphi） */
-        val noise: List<NoiseArea> = emptyList()
+        val noise: List<NoiseArea> = emptyList(),
+        /** Phira extra.json effects（异象）：原样写回 */
+        val extraEffects: String = "",
+        /** 异象自定义 shader 所在的项目导入目录 */
+        val assetsDir: File? = null
     )
     private var pendingExport: PendExport? = null
     /** 项目缩略图缓存：按访问顺序的 LRU（最多 24 个，避免项目一多就把内存占满） */
@@ -1051,7 +1055,10 @@ class MainActivity : Activity() {
             tabId = t.id,
             bpmOffsetMs = round3(t.bpmOffset.toDoubleOrNull() ?: 0.0)
         )
-        pendingExport = PendExport(meta, draft.lines, draft.notes, draft.noise)
+        pendingExport = PendExport(
+            meta, draft.lines, draft.notes, draft.noise, draft.extraEffects,
+            ProjectStorage.importedDir(t.id)
+        )
         val safe = t.name.replace(Regex("[\\\\/:*?\"<>|\\s]+"), "_").ifEmpty { "未命名" }
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
@@ -1417,7 +1424,12 @@ class MainActivity : Activity() {
             val pe = pendingExport ?: return
             try {
                 val tmp = File(cacheDir, "export.zip")
-                if (PezExporter.export(pe.meta, pe.lines, pe.notes, contentResolver, tmp, pe.noise)) {
+                if (PezExporter.export(
+                        pe.meta, pe.lines, pe.notes, contentResolver, tmp, pe.noise,
+                        extraEffects = pe.extraEffects,
+                        extraAssetsDir = pe.assetsDir
+                    )
+                ) {
                     contentResolver.openOutputStream(data.data!!)?.use { out ->
                         tmp.inputStream().use { it.copyTo(out, 65536) }
                     }
@@ -2258,7 +2270,7 @@ class MainActivity : Activity() {
             draftFile.writeText(
                 DraftCodec.encode(
                     draftLines, chart.notes, emptyList(), chart.noiseAreas,
-                    emptySet(), emptySet(), chart.videos
+                    emptySet(), emptySet(), chart.videos, chart.extraEffects
                 )
             )
         } catch (e: Exception) {
@@ -3259,10 +3271,9 @@ class MainActivity : Activity() {
         }
     }
 
-    /** 记一条聊天消息（内存里最多留 MAX 条，和本地存盘一致，避免越聊越占内存） */
+    /** 记一条聊天消息；不限制条数，上下文满了由 AiHistoryCompressor 压进 memory.md */
     private fun rememberChat(mine: Boolean, text: String) {
         aiChatMessages.add(mine to text)
-        while (aiChatMessages.size > AiChatStore.MAX) aiChatMessages.removeAt(0)
         AiChatStore.save(this, aiChatMessages)
     }
 
@@ -3304,31 +3315,61 @@ class MainActivity : Activity() {
         aiChatBusy = true
         val cancel = AiClient.Cancel()
         aiChatCancel = cancel
-        val history = aiChatMessages.takeLast(10)
         val gen = aiChatGen
         Thread {
             try {
-                val msgs = ArrayList<Pair<String, String>>()
-                msgs.add("system" to AiPrompts.systemAgentChat(ep.persona))
-                for ((mine, t) in history) msgs.add((if (mine) "user" else "assistant") to t)
+                // 上下文不设条数上限：默认全发；只有 API 报上下文超长时才压缩进 memory.md
+                fun buildMsgs(): ArrayList<Pair<String, String>> {
+                    val list = ArrayList<Pair<String, String>>()
+                    val mem = AiMemory.load(this@MainActivity)
+                    list.add("system" to (AiPrompts.systemAgentChat(ep.persona) +
+                        if (mem.isNotBlank()) "\n\n【长期记忆（本地 memory.md）】\n$mem" else ""))
+                    val hist = ArrayList(aiChatMessages)
+                    val start = if (mem.isBlank()) 0 else
+                        AiMemory.compressedCount(this@MainActivity).coerceIn(0, hist.size)
+                    for (i in start until hist.size) {
+                        val (mine, t) = hist[i]
+                        list.add((if (mine) "user" else "assistant") to t)
+                    }
+                    return list
+                }
 
+                var msgs = buildMsgs()
                 var round = 0
                 var lastPush = 0L
-                while (true) {
-                    if (round > 0) ui.post { bubble.text = "AI：正在查资料…" }
-                    val full = AiClient.chat(
-                        ep, msgs, cancel, maxTokens = 2048, temperature = 0.7,
-                        onDelta = { s ->
-                            // 流式增量很多，限流到 ~150ms 一次，避免频繁整段重排版
-                            if (round == 0) {
-                                val now = android.os.SystemClock.elapsedRealtime()
-                                if (now - lastPush > 150) {
-                                    lastPush = now
-                                    ui.post { bubble.text = "AI：" + splitAgentCommands(s).first }
-                                }
+                var ctxRetried = false
+
+                fun call(m: List<Pair<String, String>>): String = AiClient.chat(
+                    ep, m, cancel, maxTokens = 2048, temperature = 0.7,
+                    onDelta = { s ->
+                        // 流式增量很多，限流到 ~150ms 一次，避免频繁整段重排版
+                        if (round == 0) {
+                            val now = android.os.SystemClock.elapsedRealtime()
+                            if (now - lastPush > 150) {
+                                lastPush = now
+                                ui.post { bubble.text = "AI：" + splitAgentCommands(s).first }
                             }
                         }
-                    )
+                    }
+                )
+
+                while (true) {
+                    if (round > 0) ui.post { bubble.text = "AI：正在查资料…" }
+                    val full: String = try {
+                        call(msgs)
+                    } catch (e: Exception) {
+                        if (ctxRetried || round != 0 || !AiHistoryCompressor.isContextOverflow(e)) throw e
+                        ctxRetried = true
+                        ui.post { bubble.text = "AI：上下文已满，正在压缩记忆…" }
+                        val hist = ArrayList(aiChatMessages)
+                        val from = AiMemory.compressedCount(this@MainActivity).coerceIn(0, hist.size)
+                        val to = (hist.size - AiHistoryCompressor.KEEP_RECENT).coerceAtLeast(0)
+                        if (to <= from ||
+                            !AiHistoryCompressor.compress(this@MainActivity, ep, hist, from, to, cancel)
+                        ) throw e
+                        msgs = buildMsgs()
+                        call(msgs)
+                    }
                     val (clean, cmds) = splitAgentCommands(full)
                     // 联网类命令在后台跑，结果回灌给 AI 再回答一轮
                     val tools = ArrayList<String>()
@@ -3387,6 +3428,7 @@ class MainActivity : Activity() {
                 aiChatGen++
                 aiChatMessages.clear()
                 AiChatStore.clear(this)
+                AiMemory.clear(this)          // 「清空」同时清掉本地记忆 memory.md
                 aiChatLoaded = true
                 buildAiChatPanel()
                 toast("已清空聊天记录")

@@ -2673,6 +2673,7 @@ class RecordActivity : Activity() {
             override fun declaredLayerValues(): Set<Int> = recordView.declaredLayers
             override fun declaredNoiseLayerValues(): Set<String> = recordView.noiseDeclaredLayerKeys()
             override fun videos(): List<VideoBg> = recordView.videos.map { it.copy() }
+            override fun extraEffects(): String = recordView.extraEffects
 
             override fun applyDraft(text: String) {
                 try {
@@ -2932,15 +2933,7 @@ class RecordActivity : Activity() {
     }
 
     // ---------------------------------------------------------------- AI（写谱 / 修谱 / 缤纷）
-    /** 正在跑的 AI 任务（null = 空闲） */
-    private var aiCancel: AiClient.Cancel? = null
-    private var aiDialog: android.app.AlertDialog? = null
-    private var aiBar: ProgressBar? = null
-    private var aiMsg: TextView? = null
-    /** AI 开始前的谱面快照：结束后可以点「撤回」还原 */
-    private var aiBeforeDraft: String? = null
-    /** 本轮 AI 是否已经把「改之前」压进了撤销栈（决定「撤回」用撤销还是整份载入） */
-    private var aiUndoSeeded = false
+    // 三个按钮直接进 AI 聊天抽屉（自动发一句话），不再有自己的进度弹窗。
 
     /** 「更多」菜单里追加 AI 三个按钮（写在菜单最下面，和现有开关同一套样式） */
     /** 设备屏幕刷新率（取整）；拿不到退回 60。帧率占位框的默认值用 */
@@ -4000,368 +3993,21 @@ class RecordActivity : Activity() {
         else -> 3
     }
 
+    /**
+     * 「自动写谱 / 自动修谱 / 自动缤纷」：不再弹自己的进度窗，
+     * 直接打开 AI 聊天抽屉，把对应的一句话当成玩家发出去（用户点名）。
+     */
     private fun runAi(mode: Int) {
-        if (aiCancel != null) { toast("AI 正在制作中，先等它结束"); return }
-        // 打歌中也能用：先停掉 Autoplay，回到编辑态再开始
+        // 打歌中也能用：先停掉 Autoplay，回到编辑态
         if (recordView.playMode) exitPlay()
         if (coopRole != 0) { toast("联机中不支持 AI 操作（谱面要实时同步给房间里的人）"); return }
-        val ep = AiStore.active(this)
-        if (ep == null || !ep.usable) {
-            toast("请先在主界面长按「AI」按钮配置接口、API Key 和模型")
-            return
-        }
         showOtherMenu(false)
-        val title = when (mode) {
-            0 -> "自动写谱"
-            1 -> "自动修谱"
-            else -> "自动缤纷"
+        val prompt = when (mode) {
+            0 -> "写谱"
+            1 -> "修复错位音符"
+            else -> "增加判定线动画"
         }
-        // 做谱前先检查设备延迟：延迟太大写出来的谱根本没法打（写谱/修谱才需要）
-        if (mode != 2 && meta.delayMs > 150) {
-            KbAlertBuilder(this)
-                .setTitle("延迟偏大")
-                .setMessage("当前设备延迟是 ${meta.delayMs} ms，偏大，写出来的谱可能对不上音乐。\n建议先去「校准」再回来。仍然继续吗？")
-                .setPositiveButton("继续") { _, _ -> launchAi(mode, ep, title) }
-                .setNegativeButton("取消", null)
-                .show()
-            return
-        }
-        launchAi(mode, ep, title)
-    }
-
-    private fun launchAi(mode: Int, ep: AiEndpoint, title: String) {
-        // 记录改之前的谱面，AI 做错了可以「撤回」
-        aiBeforeDraft = try { recordView.saveDraft() } catch (_: Exception) { null }
-        aiUndoSeeded = false
-        showAiDialog(title)
-        startAiJob(mode, ep)
-    }
-
-    /** 原生弹窗：标题 + 「正在制作中」+ 进度条 + 底部「取消 / 关闭」 */
-    private fun showAiDialog(title: String) {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp2(18), dp2(6), dp2(18), dp2(2))
-        }
-        val msg = TextView(this).apply {
-            text = "正在制作中…"
-            setTextColor(0xFF333333.toInt())
-            textSize = 13f
-            setPadding(0, 0, 0, dp2(8))
-        }
-        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
-            progress = 0
-            isIndeterminate = true
-        }
-        box.addView(msg)
-        box.addView(bar, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp2(18)
-        ))
-        aiMsg = msg
-        aiBar = bar
-        val d = KbAlertBuilder(this)
-            .setTitle(title)
-            .setView(box)
-            .setNegativeButton("取消", null)
-            .setNeutralButton("撤回", null)
-            .setPositiveButton("关闭", null)
-            .setCancelable(false)
-            .create()
-        d.setOnShowListener {
-            d.getButton(android.app.AlertDialog.BUTTON_POSITIVE).isEnabled = false
-            d.getButton(android.app.AlertDialog.BUTTON_NEUTRAL).isEnabled = false
-            d.getButton(android.app.AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
-                // 取消 = 停掉请求，已经生成的音符/特效保留
-                aiCancel?.cancelled = true
-                d.getButton(android.app.AlertDialog.BUTTON_NEGATIVE).isEnabled = false
-                aiMsg?.text = "正在停止，保留已生成的内容…"
-            }
-        }
-        d.show()
-        aiDialog = d
-    }
-
-    private fun startAiJob(mode: Int, ep: AiEndpoint) {
-        val cancel = AiClient.Cancel()
-        aiCancel = cancel
-        val dur = durationMs.toLong().coerceAtLeast(1L)
-        val bpm = meta.bpm
-        val level = meta.level
-        Thread {
-            var holder: AiChart.Holder? = null
-            var parsed = 0
-            var expected = 1
-            var scanFrom = 0
-            var lastApply = 0L
-            var usedLocal = false
-            fun ui(block: () -> Unit) = runOnUiThread { if (!isFinishing && !isDestroyed) block() }
-
-            fun applyNow(enhance: Boolean = false) {
-                val h = holder ?: return
-                lastApply = SystemClock.elapsedRealtime()
-                ui { applyAiHolder(h, enhance) }
-            }
-
-            /** 从收到的整段文本里扫描「已经闭合」的 JSON 对象逐个应用。
-             *  不依赖换行 —— AI 若把数组/多个对象挤在一行也能解析；半截的对象留给下一段。 */
-            fun consume(full: String) {
-                var i = scanFrom
-                while (i < full.length) {
-                    if (full[i] != '{') { i++; continue }
-                    var depth = 0
-                    var inStr = false
-                    var esc = false
-                    var j = i
-                    var end = -1
-                    while (j < full.length) {
-                        val c = full[j]
-                        if (inStr) {
-                            if (esc) esc = false
-                            else if (c == '\\') esc = true
-                            else if (c == '"') inStr = false
-                        } else when (c) {
-                            '"' -> inStr = true
-                            '{' -> depth++
-                            '}' -> {
-                                depth--
-                                if (depth == 0) { end = j; break }
-                            }
-                        }
-                        j++
-                    }
-                    if (end < 0) { scanFrom = i; return }      // 还没闭合，等下一段
-                    val obj = full.substring(i, end + 1)
-                    i = end + 1
-                    scanFrom = i
-                    val h = holder ?: continue
-                    if (AiChart.applyJsonLine(obj, h, dur, bpm, meta.hLines)) {
-                        parsed++
-                        val p = (parsed * 92.0 / expected).toInt().coerceIn(0, 92) + 6
-                        ui {
-                            aiBar?.isIndeterminate = false
-                            if ((aiBar?.progress ?: 0) < p) aiBar?.progress = p
-                        }
-                        if (SystemClock.elapsedRealtime() - lastApply > 800) applyNow(false)
-                    }
-                }
-                scanFrom = i
-            }
-
-            try {
-                // 1) 音频分析（写谱/修谱要用；缤纷只看谱面）
-                var beats: List<AudioBeats.Beat> = emptyList()
-                if (mode != 2) {
-                    ui { aiMsg?.text = "正在分析音频…"; aiBar?.isIndeterminate = true }
-                    val r = AudioBeats.analyze(this, meta.musicUri, isCancelled = { cancel.cancelled })
-                    if (r != null) beats = r.beats
-                }
-                if (cancel.cancelled) throw InterruptedException("cancelled")
-
-                // 2) 准备提示词和初始谱面
-                val baseLines = AiChart.copyLines(recordView.lines)
-                val baseNotes = if (mode == 0) ArrayList<RecordedNote>() else ArrayList(recordView.notes)
-                holder = AiChart.Holder(
-                    baseLines, baseNotes,
-                    (baseLines.maxOfOrNull { it.id } ?: 0) + 1,
-                    // 噪域 / 空图层声明必须带进 Holder：以前缺这三项，走一次「自动写谱」
-                    // 就会把整张谱的噪域和空图层清光（写回草稿时是空的）
-                    noises = recordView.noiseAreas.toMutableList(),
-                    declaredLayers = recordView.declaredLayers,
-                    declaredNoiseLayers = recordView.noiseDeclaredLayerKeys(),
-                    videos = recordView.videos.map { it.copy() },
-                    writeMode = mode == 0,
-                    diversify = mode == 0,
-                    difficulty = difficultyOf(level)
-                )
-                val system: String
-                val user: String
-                val difficulty = difficultyOf(level)
-                when (mode) {
-                    0 -> {
-                        val durSec = dur / 1000.0
-                        // 难度 0~20 → 每秒音符数 0.7~3.3（不再堆成一片）
-                        expected = Math.round((0.7 + difficulty * 0.13) * durSec)
-                            .toInt().coerceIn(30, 900)
-                        system = AiPrompts.systemWrite()
-                        user = AiPrompts.writeUser(
-                            bpm, meta.bpmOffsetMs, dur, level, difficulty, baseLines, beats, expected
-                        )
-                    }
-                    1 -> {
-                        expected = (baseNotes.size / 3).coerceIn(8, 60)
-                        system = AiPrompts.systemFix()
-                        user = AiPrompts.fixUser(
-                            bpm, dur, beats, AiChart.chartDigest(baseLines, baseNotes)
-                        )
-                    }
-                    else -> {
-                        expected = 24
-                        system = AiPrompts.systemDeco()
-                        user = AiPrompts.decoUser(
-                            bpm, dur, AiChart.chartDigest(baseLines, baseNotes), expected
-                        )
-                    }
-                }
-                ui {
-                    aiMsg?.text = "AI 正在制作中…"
-                    aiBar?.isIndeterminate = false
-                    aiBar?.progress = 6
-                }
-
-                // 3) 流式请求，边收边套用
-                val aiMessages = mutableListOf("system" to system, "user" to user)
-                val full = AiClient.chat(
-                    ep,
-                    aiMessages,
-                    cancel,
-                    maxTokens = if (mode == 0) 8192 else 4096,
-                    temperature = if (mode == 0) 0.8 else 0.5,
-                    onDelta = { text -> consume(text) }
-                )
-                // 收尾：把最后一段也扫一遍
-                consume(full)
-                // 写谱时按“时间覆盖”续写：只输出到一半、或大量重复导致去重后变少，都要继续补到曲尾
-                if (mode == 0 && !cancel.cancelled && parsed > 0 && dur > 0) {
-                    aiMessages.add("assistant" to full)
-                    var round = 0
-                    while (round < 3 && !cancel.cancelled) {
-                        val h = holder ?: break
-                        val lastMs = h.notes.maxOfOrNull { it.startMs } ?: 0L
-                        if (h.notes.isEmpty()) break
-                        val tailGap = dur - lastMs
-                        if (tailGap <= maxOf(2000L, dur / 20)) break
-                        scanFrom = 0
-                        ui { aiMsg?.text = "AI 正在续写后半段…（已覆盖 ${lastMs / 1000}s / ${dur / 1000}s）" }
-                        val contPrompt = "继续写谱。已有音符最后到 ${lastMs}ms，曲长 ${dur}ms。" +
-                            "请只输出 ${lastMs}ms 之后的新音符，按时间递增，最后一个音符要接近曲长；" +
-                            "不要重复 ${lastMs}ms 及之前的音符，不要解释，一行一个 JSON 对象。"
-                        val cont = AiClient.chat(
-                            ep,
-                            aiMessages + ("user" to contPrompt),
-                            cancel,
-                            maxTokens = 8192,
-                            temperature = 0.8,
-                            onDelta = { text -> consume(text) }
-                        )
-                        consume(cont)
-                        aiMessages.add("assistant" to cont)
-                        val newLast = holder?.notes?.maxOfOrNull { it.startMs } ?: lastMs
-                        if (newLast <= lastMs) break
-                        round++
-                    }
-                }
-                // AI 完全没给出可识别音符时，用本地节拍引擎兜底（时间仍然只取重音点）
-                if (mode == 0 && !cancel.cancelled && parsed == 0) {
-                    holder?.let { h ->
-                        val local = AutoChart.build(
-                            beats, difficulty, h.lines.firstOrNull()?.id ?: 0, dur, bpm
-                        )
-                        if (local.isNotEmpty()) {
-                            h.notes.clear()
-                            h.notes.addAll(local)
-                            parsed = local.size
-                            usedLocal = true
-                        }
-                    }
-                }
-            } catch (e: Exception) {
-                val msg = when {
-                    cancel.cancelled -> "已取消"
-                    e.message.isNullOrBlank() -> "请求失败"
-                    else -> "请求失败：" + e.message
-                }
-                Log.w(TAG, "AI job failed", e)
-                ui {
-                    holder?.let { applyAiHolder(it, true) }
-                    aiBeforeDraft?.let { aiUndoSeeded = recordView.seedUndoForReplace(it) }
-                    finishAiUi(if (cancel.cancelled) "已停止，保留已生成的内容" else msg, false)
-                }
-                aiCancel = null
-                return@Thread
-            }
-
-            ui {
-                holder?.let { applyAiHolder(it, true) }
-                aiBeforeDraft?.let { aiUndoSeeded = recordView.seedUndoForReplace(it) }
-                // 注意：这里**不落盘** —— 用户退出时选「不保存」才不保存，选「保存」才写草稿
-                val h = holder
-                val n = h?.notes?.size ?: 0
-                val what = when {
-                    usedLocal -> "AI 未返回结果，已按节拍本地生成 " + n + " 个音符"
-                    parsed == 0 -> "AI 没有返回可识别的节奏数据，请重试或换个模型"
-                    mode == 0 -> "已写入 " + n + " 个音符"
-                    mode == 1 -> "已修正 " + parsed + " 处"
-                    else -> "已添加 " + parsed + " 条特效"
-                }
-                finishAiUi(if (cancel.cancelled) "已停止，保留已生成的内容" else "完成：" + what, true)
-            }
-            aiCancel = null
-        }.start()
-    }
-
-    /** 结束态：进度 100、允许点「关闭」；[ok]=true 才提示成功 */
-    private fun finishAiUi(text: String, ok: Boolean) {
-        aiMsg?.text = text
-        aiBar?.isIndeterminate = false
-        aiBar?.progress = 100
-        aiDialog?.getButton(android.app.AlertDialog.BUTTON_POSITIVE)?.isEnabled = true
-        aiDialog?.getButton(android.app.AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
-            aiDialog?.dismiss()
-        }
-        aiDialog?.getButton(android.app.AlertDialog.BUTTON_NEGATIVE)?.isEnabled = false
-        // 「撤回」：还原 AI 开始前的谱面
-        val before = aiBeforeDraft
-        aiDialog?.getButton(android.app.AlertDialog.BUTTON_NEUTRAL)?.apply {
-            isEnabled = before != null
-            setOnClickListener {
-                before?.let {
-                    // seedUndoForReplace 已经把「AI 改之前」压成一步撤销；这里必须走 undoLast()
-                    // 把这一步真正消费掉（还能用「重做」再加回来）。以前直接 loadDraft 会把
-                    // 这一步留在栈上，之后玩家再点撤销会莫名少掉更早的一步。
-                    if (!aiUndoSeeded || !recordView.undoLast()) {
-                        // 兜底（快照解析失败 / 联机锁定等）：整份载入，保留之前手改的历史
-                        try { recordView.loadDraft(it, keepHistory = true) } catch (_: Exception) {}
-                    }
-                }
-                aiBeforeDraft = null
-                aiUndoSeeded = false
-                isEnabled = false
-                aiDialog?.getButton(android.app.AlertDialog.BUTTON_POSITIVE)?.isEnabled = true
-                toast("已撤回 AI 的改动")
-                refreshInfo()
-                aiDialog?.dismiss()
-            }
-        }
-        if (ok) toast(text)
-        refreshInfo()
-    }
-
-    /** 把 AI 当前结果整体套进 RecordView（替换谱面，走草稿编解码，保证正反面/假音符都带上） */
-    private fun applyAiHolder(h: AiChart.Holder, enhance: Boolean) {
-        try {
-            // 续写可能产生重复音符：按 类型+时间+位置+线 去重
-            val seen = HashSet<String>()
-            val notes = h.notes.filter {
-                seen.add(it.type.toString() + "|" + it.startMs + "|" + it.endMs + "|" +
-                    it.lineId + "|" + Math.round(it.posX * 1000f))
-            }.sortedBy { it.startMs }
-            // 只有最终落盘时才做模板/抽稀后处理：流式预览阶段少算一遍，省 CPU
-            val finalNotes = if (enhance && h.diversify)
-                AutoChart.enhance(notes, h.difficulty, durationMs.toLong(), meta.bpm)
-            else notes
-            val text = DraftCodec.encode(
-                h.lines, finalNotes,
-                noise = h.noises,
-                declaredLayers = h.declaredLayers,
-                declaredNoiseLayers = h.declaredNoiseLayers,
-                videos = h.videos
-            )
-            // keepHistory=true：流式预览会反复套用，别每次都把撤销历史清空；
-            // 这一轮结束由 seedUndoForReplace 补一条「AI 改之前」的撤销步
-            recordView.loadDraft(text, keepHistory = true)
-            recordView.invalidate()
-        } catch (_: Exception) {}
+        aiDrawer.sendPrompt(prompt)
     }
 
     /** 把当前谱面写进草稿文件；写成功返回 true（写失败不再静默：调用方要能提示） */
@@ -4464,10 +4110,6 @@ class RecordActivity : Activity() {
         val r = round3(d)
         return if (r == Math.floor(r) && !r.isInfinite()) r.toLong().toString() else r.toString()
     }
-
-    /** 从「难度」文本里取 0~20 的数值（"12+" "Lv.15" "9.5" 都能认；没有数字默认 8） */
-    private fun difficultyOf(level: String): Double =
-        Regex("\\d+(?:\\.\\d+)?").find(level)?.value?.toDoubleOrNull()?.coerceIn(0.0, 20.0) ?: 8.0
 
     /** 读取输入框并应用变速（0.5~2.0） */
     private fun applySpeedFromInput() {
@@ -4683,7 +4325,12 @@ class RecordActivity : Activity() {
         // 判定线姿态全在 recordView.lines 里，meta 只提供曲目信息
         val ok = PezExporter.export(
             meta, recordView.lines, list, contentResolver, tmp,
-            recordView.noiseAreas, recordView.videos, onProgress
+            noiseAreas = recordView.noiseAreas,
+            videos = recordView.videos,
+            extraEffects = recordView.extraEffects,
+            extraAssetsDir = meta.tabId.takeIf { it.isNotEmpty() }
+                ?.let { ProjectStorage.importedDir(it) },
+            onProgress = onProgress
         )
         return if (ok) tmp else null
     }
@@ -5341,13 +4988,11 @@ class RecordActivity : Activity() {
         // 注意：这里**不能**把 Coop 回调置空 —— onDestroy 可能晚于 MainActivity.onResume，
         // 会把主界面刚绑好的回调清掉。改成回调里判断 isFinishing / isDestroyed。
         if (coopRole == 1) saveDraft()
-        // AI 任务：页面被销毁就停掉请求（线程里会自己看 isFinishing/isDestroyed）
-        aiCancel?.cancelled = true
-        if (::aiDrawer.isInitialized) aiDrawer.close()
-        try { aiDialog?.dismiss() } catch (_: Exception) {}
-        aiDialog = null
-        aiBar = null
-        aiMsg = null
+        // 退出编辑页 = 强制打断当前 AI 任务（只停请求，已经套用的半成品保留，不撤回）
+        if (::aiDrawer.isInitialized) {
+            aiDrawer.cancelTask()
+            aiDrawer.close()
+        }
         exportTicker?.let { handler.removeCallbacks(it) }
         exportTicker = null
         try { exportDlg?.dismiss() } catch (_: Exception) {}

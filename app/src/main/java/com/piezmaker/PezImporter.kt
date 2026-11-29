@@ -90,7 +90,12 @@ class ImportedChart(
      */
     val noiseAreas: List<NoiseArea> = emptyList(),
     /** 视频背景（Phira `extra.json` 的 `videos`）：文件已抽到项目导入目录 */
-    val videos: List<VideoBg> = emptyList()
+    val videos: List<VideoBg> = emptyList(),
+    /**
+     * Phira `extra.json` 的 `effects`（异象）原始 JSON 数组。
+     * FRPHI 只原样保存/导出，不渲染、不修改、不新建。
+     */
+    val extraEffects: String = ""
 ) {
     /** 全部音符（按时间排序，跨判定线合并） */
     val notes: List<RecordedNote> = lines.flatMap { it.notes }.sortedBy { it.startMs }
@@ -100,6 +105,35 @@ class ImportedChart(
 
     /** 兼容旧调用：主判定线的关键帧 */
     val keyframes: List<LineKeyframe> get() = lines.firstOrNull()?.keyframes ?: emptyList()
+}
+
+/**
+ * Phira `extra.json` 的 effects（异象）辅助：找自定义 shader、生成项目内的保存名。
+ * 预设 shader（glitch / chromatic 等）没有文件，不需要处理。
+ */
+object PezEffects {
+    /** effects 里 `shader` 以 `/` 开头的是包内自定义 shader 路径 */
+    fun shaderPaths(effectsJson: String): List<String> {
+        if (effectsJson.isBlank()) return emptyList()
+        val arr = runCatching { JSONArray(effectsJson) }.getOrNull() ?: return emptyList()
+        val out = LinkedHashSet<String>()
+        for (i in 0 until arr.length()) {
+            val s = arr.optJSONObject(i)?.optString("shader", "") ?: continue
+            if (s.startsWith("/") && s.length > 1) out.add(s)
+        }
+        return out.toList()
+    }
+
+    /** 去掉开头 `/` 和 `..` 等危险段，得到可以安全写进 zip 的相对路径 */
+    fun safeEntry(shaderPath: String): String =
+        shaderPath.trimStart('/').replace('\\', '/')
+            .split('/')
+            .filter { it.isNotEmpty() && it != "." && it != ".." }
+            .joinToString("/")
+
+    /** 项目目录里保存自定义 shader 的文件名（把子目录拍平，避免和别的素材撞名） */
+    fun assetName(shaderPath: String): String =
+        "__fx__" + safeEntry(shaderPath).replace('/', '_')
 }
 
 /**
@@ -421,6 +455,13 @@ object PezImporter {
 
         // 视频背景（Phira extra.json）
         val videos = parseExtraVideos(extraBytes, warnings, zipBytes, entries, saveAsset)
+        // 异象（Phira extra.json effects）：只原样保留，导出时写回
+        val extraEffects = parseExtraEffects(extraBytes)
+        if (extraEffects.isNotEmpty()) {
+            val n = runCatching { JSONArray(extraEffects).length() }.getOrDefault(0)
+            if (n > 0) warnings.add("已保留 $n 条异象（Phira effects）：FRPHI 不显示/不修改，导出时原样写回")
+            saveEffectShaders(extraEffects, zipBytes, entries, saveAsset, warnings)
+        }
 
         // 主判定线 = 音符最多的一条（设置页的"判定线位置/流速"填它）
         val main = importLines.maxByOrNull { it.notes.size } ?: importLines.first()
@@ -484,8 +525,47 @@ object PezImporter {
             warnings = warnings,
             bpmSegments = bpmSegments,
             noiseAreas = noiseAreas,
-            videos = videos
+            videos = videos,
+            extraEffects = extraEffects
         )
+    }
+
+    /**
+     * extra.json 里的 effects（异象）：`[{"start","end","shader","vars","global"}]`。
+     * 只取原始 JSON 数组文本，不解构——Phira 的 shader 路径 / vars 关键帧 / 未知字段都要原样保住。
+     */
+    private fun parseExtraEffects(extra: ByteArray?): String {
+        if (extra == null || extra.isEmpty()) return ""
+        val root = runCatching { JSONObject(decodeText(extra)) }.getOrNull() ?: return ""
+        val arr = root.optJSONArray("effects") ?: return ""
+        return if (arr.length() == 0) "" else arr.toString()
+    }
+
+    /**
+     * 异象里引用的自定义 shader 文件（`shader: "/xxx.glsl"`）：
+     * 从压缩包抽到项目目录，导出时按原路径写回，否则 Phira 会因为找不到 shader 读不了谱。
+     */
+    private fun saveEffectShaders(
+        effectsJson: String,
+        zipBytes: ByteArray,
+        entries: List<ZipReader.Entry>,
+        saveAsset: (String, InputStream) -> Boolean,
+        warnings: MutableList<String>
+    ) {
+        val paths = PezEffects.shaderPaths(effectsJson)
+        if (paths.isEmpty()) return
+        var saved = 0
+        for (p in paths) {
+            val want = PezEffects.safeEntry(p)
+            val e = entries.firstOrNull { it.name.replace('\\', '/').trimStart('/') == want }
+                ?: entries.firstOrNull {
+                    it.name.replace('\\', '/').substringAfterLast('/') == want.substringAfterLast('/')
+                }
+            val bytes = e?.let { ZipReader.bytes(zipBytes, it) } ?: continue
+            if (saveAsset(PezEffects.assetName(p), java.io.ByteArrayInputStream(bytes))) saved++
+        }
+        if (saved > 0) warnings.add("已保留 $saved 个异象自定义 shader 文件")
+        else warnings.add("异象引用了自定义 shader，但压缩包里没找到文件；导出时可能缺 shader")
     }
 
     /**

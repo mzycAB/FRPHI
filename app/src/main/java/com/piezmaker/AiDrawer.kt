@@ -55,6 +55,9 @@ class AiDrawer(
         /** 视频背景（AI 写回草稿时要带上，否则一整轮改动会把视频清掉） */
         fun videos(): List<VideoBg> = emptyList()
 
+        /** Phira extra.json effects（异象）：AI 不改，写回草稿时必须原样带上 */
+        fun extraEffects(): String = ""
+
         /** 把草稿文本套进编辑器（**保留**编辑器自己的撤销历史，改动前的状态由编辑器自己拍快照） */
         fun applyDraft(text: String)
 
@@ -131,8 +134,9 @@ class AiDrawer(
     private var busy = false
     private var cancel: AiClient.Cancel? = null
     private var gen = 0
+    /** 编辑页已销毁：后台线程的收尾不要再碰视图 */
+    @Volatile private var stopped = false
     private var lastPush = 0L
-    private var lastBubble: TextView? = null
 
     private val history = mutableListOf<Pair<Boolean, String>>()
     private var beatsCache: List<AudioBeats.Beat>? = null
@@ -356,10 +360,27 @@ class AiDrawer(
         for ((mine, text) in history) addBubble(mine, text)
     }
 
+    /**
+     * 退出编辑页时才调：真正打断正在跑的 AI 任务。
+     * 单纯收起抽屉**不打断**（用户要求：关聊天框不能停掉 AI；已经套用的部分不用撤回）。
+     */
+    fun cancelTask() {
+        stopped = true
+        cancel?.cancelled = true
+        gen++
+        handler.removeCallbacksAndMessages(null)
+    }
+
+    /** 编辑页「自动写谱 / 自动修谱 / 自动缤纷」：打开抽屉，把这句话当成玩家发出去 */
+    fun sendPrompt(text: String) {
+        show()
+        // 这三个入口必须走真正的 AI；没配置时不能落到本地写谱，否则修谱/缤纷会把谱面写乱
+        sendChat(text, requireAi = true)
+    }
+
     fun close() {
         if (!open) return
         open = false
-        cancel?.cancelled = true
         input.clearFocus()
         hideIme()
         // 高度还原成铺满（键盘弹出时被收短过），下次打开才是正常的一整屏
@@ -435,7 +456,6 @@ class AiDrawer(
 
     private fun remember(mine: Boolean, text: String) {
         history.add(mine to text)
-        while (history.size > AiChatStore.MAX) history.removeAt(0)
         AiChatStore.save(act, history)
     }
 
@@ -448,6 +468,7 @@ class AiDrawer(
                 gen++
                 history.clear()
                 AiChatStore.clear(act)
+                AiMemory.clear(act)          // 用户要求：「清空」同时清掉本地记忆 memory.md
                 col.removeAllViews()
                 detachProgress()
             }
@@ -456,7 +477,7 @@ class AiDrawer(
     }
 
     // ---------------------------------------------------------------- 发送
-    private fun sendChat(raw: String) {
+    private fun sendChat(raw: String, requireAi: Boolean = false) {
         val text = raw.trim()
         if (text.isEmpty()) return
         if (busy) { hooks.status("AI 还在回复…"); return }
@@ -468,13 +489,20 @@ class AiDrawer(
         }
         val ep = AiStore.active(act)
         if (ep == null || !ep.usable) {
-            localAnswer(text)
+            if (requireAi) {
+                remember(true, text)
+                addBubble(true, text)
+                val hint = "未接入 AI：请先在主界面长按「AI」按钮配置接口、API Key 和模型。"
+                addBubble(false, hint)
+                remember(false, hint)
+            } else {
+                localAnswer(text)
+            }
             return
         }
         remember(true, text)
         addBubble(true, text)
         val bubble = addBubble(false, "正在回复…", bar = true)
-        lastBubble = bubble
         lastPush = 0L
         busy = true
         val c = AiClient.Cancel()
@@ -507,7 +535,7 @@ class AiDrawer(
         var parsedNotes = 0
         var scanFrom = 0
 
-        fun post(block: () -> Unit) = handler.post { block() }
+        fun post(block: () -> Unit) = handler.post { if (!stopped) block() }
 
         fun applyNow() {
             val h = holder ?: return
@@ -522,7 +550,8 @@ class AiDrawer(
                 noise = h.noises,
                 declaredLayers = h.declaredLayers,
                 declaredNoiseLayers = h.declaredNoiseLayers,
-                videos = h.videos
+                videos = h.videos,
+                extraEffects = h.extraEffects
             )
             // 已经点了「撤回/停止」就别再把结果套回去（否则撤回完又被这一帧覆盖，等于没撤）
             post { if (!c.cancelled) hooks.applyDraft(text) }
@@ -540,6 +569,7 @@ class AiDrawer(
                 declaredLayers = hooks.declaredLayerValues(),
                 declaredNoiseLayers = hooks.declaredNoiseLayerValues(),
                 videos = hooks.videos(),
+                extraEffects = hooks.extraEffects(),
                 writeMode = writing, diversify = writing, difficulty = levelValue()
             )
         }
@@ -587,49 +617,66 @@ class AiDrawer(
         }
 
         try {
-            // 编辑页的 AI 每一轮都带谱面上下文与 JSON 协议。
-            // 以前只在那句话里出现"谱/音符/判定线"等关键词时才带，用户说
-            // "改一下""继续""这样呢"时模型就看不到谱面，表现得像"识别不到谱子"。
-            // 要不要动手仍由模型决定，这里只是把真实的谱面数据给它看。
-            val chartTurn = true
-            val msgs = ArrayList<Pair<String, String>>()
-            msgs.add("system" to AiPrompts.systemEditorChat(chartTurn, ep.persona))
-            // 只带最近 8 条，省 token
-            // 当前这句在下面的上下文里再带一次（带曲目信息），历史里不要重复
-            for ((mine, t) in history.dropLast(1).takeLast(8)) msgs.add((if (mine) "user" else "assistant") to t)
-            // 当前这句一定要发给模型：
-            //  - 要动谱面/查 BPM → 带上曲目上下文（里面已有玩家原话，不再重复）
-            //  - 只是聊天 → 原样发这句（以前这里漏了，闲聊时模型根本收不到用户的话）
-            val withChartData = true
-            if (withChartData) {
+            // 上下文不设条数上限：默认把全部聊天记录原样发给模型（上限交给 API 厂商）。
+            // 只有 API 真报「上下文超长」时才把较早的对话压进本地 memory.md，再重试一次。
+            fun buildMsgs(): ArrayList<Pair<String, String>> {
+                val list = ArrayList<Pair<String, String>>()
+                val mem = AiMemory.load(act)
+                list.add("system" to (AiPrompts.systemEditorChat(true, ep.persona) +
+                    if (mem.isNotBlank()) "\n\n【长期记忆（本地 memory.md）】\n$mem" else ""))
+                val hist = ArrayList(history)
+                // 记忆已经覆盖的部分不再重复发送；最后一条是当前这句话，由下面的谱面上下文带上
+                val start = if (mem.isBlank()) 0 else AiMemory.compressedCount(act).coerceIn(0, hist.size)
+                val end = (hist.size - 1).coerceAtLeast(start)
+                for (i in start until end) {
+                    val (mine, t) = hist[i]
+                    list.add((if (mine) "user" else "assistant") to t)
+                }
                 if (writing) post { bubble.text = "AI：正在分析音频…" }
                 val beats = if (writing) loadBeats(c) else emptyList()
-                msgs.add("user" to AiPrompts.editorContext(
+                list.add("user" to AiPrompts.editorContext(
                     writing, dur, bpm, hooks.bpmOffset(), hooks.level(),
                     hooks.lines(), hooks.notes(), hooks.noises(), beats, userText, spec
                 ))
-            } else {
-                msgs.add("user" to userText)
+                return list
             }
 
+            fun call(m: List<Pair<String, String>>): String = AiClient.chat(
+                ep, m, c,
+                maxTokens = if (writing) 8192 else 4096,
+                // 闲聊/写文案别压得太死板：只有真正铺谱面时才用低一点的随机度
+                temperature = if (writing) 0.75 else 0.85,
+                onDelta = { s ->
+                    consume(s)
+                    val now = now()
+                    if (now - lastPush > 160) {
+                        lastPush = now
+                        val shown = stripJson(s)
+                        post { if (shown.isNotBlank()) bubble.text = "AI：" + shown }
+                    }
+                }
+            )
+
+            var msgs = buildMsgs()
             var round = 0
             var lastReply = ""
+            var ctxRetried = false
             while (true) {
-                val full = AiClient.chat(
-                    ep, msgs, c,
-                    maxTokens = if (writing) 8192 else 4096,
-                    // 闲聊/写文案别压得太死板：只有真正铺谱面时才用低一点的随机度
-                    temperature = if (writing) 0.75 else 0.85,
-                    onDelta = { s ->
-                        consume(s)
-                        val now = now()
-                        if (now - lastPush > 160) {
-                            lastPush = now
-                            val shown = stripJson(s)
-                            post { if (shown.isNotBlank()) bubble.text = "AI：" + shown }
-                        }
-                    }
-                )
+                val full: String = try {
+                    call(msgs)
+                } catch (e: Exception) {
+                    if (ctxRetried || round != 0 || !AiHistoryCompressor.isContextOverflow(e)) throw e
+                    ctxRetried = true
+                    post { bubble.text = "AI：上下文已满，正在压缩记忆…" }
+                    val hist = ArrayList(history)
+                    val from = AiMemory.compressedCount(act).coerceIn(0, hist.size)
+                    val to = (hist.size - AiHistoryCompressor.KEEP_RECENT).coerceAtLeast(0)
+                    if (to <= from ||
+                        !AiHistoryCompressor.compress(act, ep, hist, from, to, c)
+                    ) throw e
+                    msgs = buildMsgs()
+                    call(msgs)
+                }
                 consume(full)
                 val cmds = splitCommands(full).second
                 // 气泡只显示人话（谱面 JSON 不往聊天里塞）
@@ -957,7 +1004,8 @@ class AiDrawer(
                     noise = hooks.noises(),
                     declaredLayers = hooks.declaredLayerValues(),
                     declaredNoiseLayers = hooks.declaredNoiseLayerValues(),
-                    videos = hooks.videos()
+                    videos = hooks.videos(),
+                    extraEffects = hooks.extraEffects()
                 )
                 onUi {
                     hooks.applyDraft(empty)     // 编辑器自己拍"改动前"快照
@@ -1016,7 +1064,8 @@ class AiDrawer(
                     AiChart.copyLines(hooks.lines()), notes,
                     noise = hooks.noises(),
                     declaredLayers = hooks.declaredLayerValues(),
-                    declaredNoiseLayers = hooks.declaredNoiseLayerValues()
+                    declaredNoiseLayers = hooks.declaredNoiseLayerValues(),
+                    extraEffects = hooks.extraEffects()
                 )
                 onUi {
                     hooks.applyDraft(draft)
